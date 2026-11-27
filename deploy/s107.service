@@ -1,0 +1,25 @@
+[Unit]
+Description=P2P LAN node srv107
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=HOME=/root
+Environment=XDG_CONFIG_HOME=/root/.config
+WorkingDirectory=/root
+Type=simple
+EnvironmentFile=/etc/p2p-lan/p2p-lan.env
+ExecStart=/root/p2p-lan/p2p-lan --room ${P2P_ROOM} --password=${P2P_PASSWORD} --node-password=${P2P_NODE_PASSWORD} --name ${P2P_NAME} --listen ${P2P_LISTEN} --subnet ${P2P_SUBNET} --tun-name ${P2P_TUN} --peer 150.158.17.73:4010 --tree-root --keepalive-secs 5 --status-json /run/p2p-lan/status.json
+Restart=always
+RestartSec=2
+RuntimeDirectory=p2p-lan
+RuntimeDirectoryMode=0755
+KillSignal=SIGINT
+TimeoutStopSec=15
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=p2p-lan
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+/target
+/gui/target
+
+# 本地变更记录（可能含测试环境信息）
+/.ai/
+
+# 本地测试/部署凭证，禁止提交
+/docs/real_test.md
+/docs/转正与生产部署.md
+/deploy/*.env
+/deploy/*.exe
+/deploy/*.bin
+
+# 运行时产物
+*.log
+*.pid

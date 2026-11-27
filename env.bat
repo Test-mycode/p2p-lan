@@ -1,0 +1,1 @@
+PATH=%PATH%;C:\Users\wtwl1\.cargo\bin;C:\Qt\compiler\mingw64_850\bin;

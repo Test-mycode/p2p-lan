@@ -1,0 +1,313 @@
+//! User-facing configuration and validation.
+
+use crate::protocol::validate_ip;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::LazyLock;
+
+/// Conservative default that survives IPv4/IPv6, direct paths, and the
+/// 74-byte tree-relay envelope even when the path MTU is only 1280.
+pub const DEFAULT_MTU: u16 = 1100;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoomSpec {
+    pub room: String,
+    pub password: String,
+    pub ip: Option<Ipv4Addr>,
+    pub subnet: String,
+    pub tun_name: String,
+    pub mtu: u16,
+    /// Candidate root of the M3 control tree for this room.
+    pub tree_root: bool,
+    /// Maximum accepted children in this room's control tree.
+    #[serde(default = "default_max_tree_children")]
+    pub max_tree_children: u32,
+    /// Alternate parent/root candidates used as relay observers and failover
+    /// backups. They are dialed lazily, not pinned.
+    #[serde(default = "default_observer_parents")]
+    pub observer_parents: u32,
+    /// Join the room as a relay/hole-punch node without creating a TUN.
+    #[serde(default)]
+    pub relay_only: bool,
+}
+
+fn default_max_tree_children() -> u32 {
+    8
+}
+
+fn default_observer_parents() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug)]
+pub struct CoreConfig {
+    pub room: String,
+    pub password: String,
+    pub node_name: String,
+    pub ip: Option<Ipv4Addr>,
+    pub listen: SocketAddr,
+    pub peers: Vec<SocketAddr>,
+    pub advertise: Option<SocketAddr>,
+    pub node_password: Option<String>,
+    pub tun_name: String,
+    pub mtu: u16,
+    pub subnet: String,
+    pub max_conn: usize,
+    pub gossip_secs: u64,
+    /// Link heartbeat interval for known/manually pinned/active peers.
+    pub keepalive_secs: u64,
+    pub status_json: Option<PathBuf>,
+    pub relay_nodes: Vec<SocketAddr>,
+    /// Legacy single-room control-tree root flag.
+    pub tree_root: bool,
+    /// Legacy single-room relay-only mode (no TUN).
+    pub relay_only: bool,
+    /// Opt-in WAN coordinator discovery.
+    pub wan_discovery: bool,
+    /// Optional multi-room specs. Empty means use the legacy single-room
+    /// fields above.
+    pub rooms: Vec<RoomSpec>,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            room: String::new(),
+            password: String::new(),
+            node_name: default_node_name(),
+            ip: None,
+            listen: "0.0.0.0:9000".parse().expect("literal"),
+            peers: Vec::new(),
+            advertise: None,
+            node_password: None,
+            tun_name: "P2PLAN".to_owned(),
+            mtu: DEFAULT_MTU,
+            subnet: "10.42.0.0/24".to_owned(),
+            max_conn: 8,
+            gossip_secs: 5,
+            keepalive_secs: 5,
+            status_json: None,
+            relay_nodes: Vec::new(),
+            tree_root: false,
+            relay_only: false,
+            wan_discovery: false,
+            rooms: Vec::new(),
+        }
+    }
+}
+
+impl CoreConfig {
+    /// Effective room list. The legacy single-room fields remain supported by
+    /// CLI/GUI callers that do not populate `rooms`.
+    pub fn room_specs(&self) -> Vec<RoomSpec> {
+        if self.rooms.is_empty() {
+            vec![RoomSpec {
+                room: self.room.clone(),
+                password: self.password.clone(),
+                ip: self.ip,
+                subnet: self.subnet.clone(),
+                tun_name: self.tun_name.clone(),
+                mtu: self.mtu,
+                tree_root: self.tree_root,
+                max_tree_children: default_max_tree_children(),
+                observer_parents: default_observer_parents(),
+                relay_only: self.relay_only,
+            }]
+        } else {
+            self.rooms.clone()
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.node_name.trim().is_empty() && self.node_name.chars().count() <= 64,
+            "节点名称必须为 1–64 个字符"
+        );
+        if let Some(node_password) = &self.node_password {
+            ensure!(!node_password.trim().is_empty(), "节点密码不能为空字符串");
+        }
+        ensure!(
+            (1..=60).contains(&self.keepalive_secs),
+            "链路心跳间隔必须在 1..=60 秒之间"
+        );
+
+        let specs = self.room_specs();
+        ensure!(!specs.is_empty(), "至少需要一个房间");
+        let mut tun_names = std::collections::HashSet::new();
+        let mut subnets = std::collections::HashSet::new();
+        for spec in &specs {
+            ensure!(!spec.room.is_empty(), "房间号不能为空");
+            ensure!(
+                (576..=1400).contains(&spec.mtu),
+                "MTU 必须在 576..=1400 之间"
+            );
+            ensure!(
+                (1..=64).contains(&spec.max_tree_children),
+                "tree child 上限必须在 1..=64 之间"
+            );
+            ensure!(
+                spec.observer_parents <= 8,
+                "observer parent 数必须在 0..=8 之间"
+            );
+            validate_password(&spec.password)?;
+            let (net, len) = parse_cidr(&spec.subnet)?;
+            if let Some(ip) = spec.ip {
+                validate_ip(ip, net, len)?;
+            }
+            if !spec.relay_only {
+                ensure!(
+                    tun_names.insert(spec.tun_name.clone()),
+                    "房间 TUN 名称重复: {}",
+                    spec.tun_name
+                );
+            }
+            ensure!(
+                subnets.insert((net, len)),
+                "房间 subnet 重复: {}/{}",
+                net,
+                len
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Default node display name from the OS hostname.
+pub fn default_node_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "node".to_owned());
+    let name = raw.trim();
+    if name.is_empty() {
+        "node".to_owned()
+    } else {
+        name.chars().take(64).collect()
+    }
+}
+
+static PW_LEN: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^[^\s]{8,64}$").expect("password length regex"));
+static PW_LOWER: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[a-z]").expect("lower regex"));
+static PW_UPPER: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[A-Z]").expect("upper regex"));
+static PW_DIGIT: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[0-9]").expect("digit regex"));
+static PW_SPECIAL: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[^A-Za-z0-9\s]").expect("special regex"));
+
+/// Password policy enforced by the CLI and GUI.
+pub fn validate_password(password: &str) -> Result<()> {
+    ensure!(
+        PW_LEN.is_match(password),
+        "密码必须 8–64 位，且不能包含空白字符"
+    );
+    ensure!(PW_LOWER.is_match(password), "密码必须包含小写字母");
+    ensure!(PW_UPPER.is_match(password), "密码必须包含大写字母");
+    ensure!(PW_DIGIT.is_match(password), "密码必须包含数字");
+    ensure!(
+        PW_SPECIAL.is_match(password),
+        "密码必须包含至少一个特殊字符"
+    );
+    Ok(())
+}
+
+pub(crate) fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8)> {
+    let (addr, len) = s
+        .split_once('/')
+        .with_context(|| format!("subnet {s} must be a.b.c.d/len"))?;
+    let net: Ipv4Addr = addr.parse().with_context(|| format!("bad subnet {s}"))?;
+    let len: u8 = len.parse().with_context(|| format!("bad prefix {s}"))?;
+    ensure!(len <= 32, "subnet prefix must be <= 32");
+    Ok((net, len))
+}
+
+/// Resolve operator-provided `host:port` / `ip:port` endpoints. DNS names may
+/// return multiple A/AAAA records; all are retained and deduplicated.
+pub fn resolve_endpoints(inputs: &[String]) -> Result<Vec<SocketAddr>> {
+    let mut resolved = Vec::new();
+    for input in inputs {
+        let text = input.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let addrs: Vec<SocketAddr> = if let Ok(addr) = text.parse() {
+            vec![addr]
+        } else {
+            text.to_socket_addrs()
+                .with_context(|| format!("解析节点地址失败: {text}"))?
+                .collect()
+        };
+        ensure!(!addrs.is_empty(), "节点地址没有解析结果: {text}");
+        resolved.extend(addrs);
+    }
+    resolved.sort();
+    resolved.dedup();
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(room: &str, subnet: &str, tun: &str) -> RoomSpec {
+        RoomSpec {
+            room: room.to_owned(),
+            password: "Passw0rd!x".to_owned(),
+            ip: None,
+            subnet: subnet.to_owned(),
+            tun_name: tun.to_owned(),
+            mtu: 1100,
+            tree_root: false,
+            max_tree_children: 8,
+            observer_parents: 1,
+            relay_only: false,
+        }
+    }
+
+    #[test]
+    fn resolves_literal_and_hostname_endpoints() {
+        let resolved = resolve_endpoints(&[
+            "127.0.0.1:9000".to_owned(),
+            "127.0.0.1:9000".to_owned(),
+            "localhost:9000".to_owned(),
+        ])
+        .unwrap();
+        assert!(resolved.contains(&"127.0.0.1:9000".parse().unwrap()));
+        assert!(!resolved.is_empty());
+    }
+
+    #[test]
+    fn rooms_override_legacy_single_room() {
+        let mut config = CoreConfig::default();
+        config.room = "legacy".to_owned();
+        config.password = "Passw0rd!x".to_owned();
+        config.rooms = vec![
+            spec("a", "10.60.0.0/24", "A"),
+            spec("b", "10.61.0.0/24", "B"),
+        ];
+        config.validate().unwrap();
+        let specs = config.room_specs();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].room, "a");
+        assert_eq!(specs[1].room, "b");
+    }
+
+    #[test]
+    fn duplicate_subnet_or_tun_is_rejected() {
+        let mut config = CoreConfig::default();
+        config.node_password = None;
+        config.rooms = vec![
+            spec("a", "10.60.0.0/24", "A"),
+            spec("b", "10.60.0.0/24", "B"),
+        ];
+        assert!(config.validate().is_err());
+        config.rooms = vec![
+            spec("a", "10.60.0.0/24", "A"),
+            spec("b", "10.61.0.0/24", "A"),
+        ];
+        assert!(config.validate().is_err());
+    }
+}
