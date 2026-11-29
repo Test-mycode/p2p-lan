@@ -10,7 +10,6 @@ use crate::room_manager::RoomManager;
 use crate::status::{Phase, Status, StatusHandle, clear_error, set_error, set_phase};
 use ant_quic::P2pEndpoint;
 use anyhow::{Context, Result};
-use saorsa_gossip::coordinator::{CoordinatorRoles, NatClass};
 use saorsa_gossip::runtime::{GossipRuntime, GossipRuntimeBuilder};
 use saorsa_gossip::transport::{GossipTransport, UdpTransportAdapter, UdpTransportAdapterConfig};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -193,12 +192,9 @@ pub async fn run_core(
         .unwrap_or_default();
     publish_local_addrs(&status, &local_addrs);
     if config.wan_discovery {
-        let publish = specs.iter().any(|spec| spec.tree_root);
-        spawn_wan_discovery(
-            Arc::clone(&gossip),
-            Arc::clone(&transport),
-            Arc::clone(&local_addrs),
-            publish,
+        tracing::warn!(
+            "--wan-discovery is temporarily disabled: coordinator FOAF \
+             competes with the GossipRuntime receive loop; waiting upstream"
         );
     }
     tracing::info!(
@@ -395,79 +391,6 @@ fn spawn_local_addr_refresh(
                 tracing::info!(addrs = ?candidates, "local address hints updated");
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    });
-}
-
-fn spawn_wan_discovery(
-    gossip: Arc<GossipRuntime>,
-    transport: Arc<UdpTransportAdapter>,
-    local_addrs: Arc<RwLock<LocalAddrs>>,
-    publish: bool,
-) {
-    if publish {
-        let gossip = Arc::clone(&gossip);
-        let local_addrs = Arc::clone(&local_addrs);
-        tokio::spawn(async move {
-            loop {
-                let endpoints: Vec<SocketAddr> = local_addrs
-                    .read()
-                    .map(|a| {
-                        a.candidates()
-                            .into_iter()
-                            .filter(|addr| !addr.ip().is_unspecified())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !endpoints.is_empty() {
-                    let roles = CoordinatorRoles {
-                        coordinator: true,
-                        reflector: true,
-                        rendezvous: false,
-                        relay: false,
-                    };
-                    if let Err(err) = gossip
-                        .coordinator
-                        .publish_coordinator_advert(roles, endpoints, NatClass::Unknown, 60_000)
-                        .await
-                    {
-                        tracing::warn!(%err, "publish coordinator advert failed");
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-        });
-    }
-
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            match gossip.coordinator.find_coordinators_via_foaf(2, 3).await {
-                Ok(adverts) => {
-                    for advert in adverts {
-                        for hint in advert.addr_hints {
-                            let local: Vec<SocketAddr> = local_addrs
-                                .read()
-                                .map(|a| a.candidates())
-                                .unwrap_or_default();
-                            if hint.addr.ip().is_unspecified() || local.contains(&hint.addr) {
-                                continue;
-                            }
-                            match transport.dial_bootstrap(hint.addr).await {
-                                Ok(peer) => {
-                                    tracing::info!(addr = %hint.addr, %peer, "WAN coordinator connected")
-                                }
-                                Err(err) => tracing::debug!(
-                                    addr = %hint.addr,
-                                    %err,
-                                    "WAN coordinator dial failed"
-                                ),
-                            }
-                        }
-                    }
-                }
-                Err(err) => tracing::debug!(%err, "coordinator discovery failed"),
-            }
         }
     });
 }

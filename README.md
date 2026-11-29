@@ -206,7 +206,7 @@ deploy/        systemd/服务示例（本地凭证文件不提交）
 - 仅 IPv4；没有 DHCP，使用自动 IPAM 或固定 IP。
 - 已知问题：ant-quic 局域网 mDNS 默认开启，当前无法配置 namespace 或关闭；同一局域网的多个房间/实例可能自动建立 transport 连接。房间控制面仍由 topic/key 隔离，但多房间 mDNS 隔离不可用。UPnP 也默认开启且当前无法关闭。
 - 子网代理、端口转发、`name.p2p` 名称解析尚未实现，只有设计文档。
-- WAN coordinator 发现仍是实验性；跨公网场景建议显式配置 known peer。
+- WAN coordinator 自动发现已暂时禁用（`--wan-discovery` 仅保留兼容参数，启动时告警；等上游接收分发修复）；跨公网场景使用显式 known peer。
 - 公网高丢包链路上 relay 性能有限；TCP 性能取决于端到端 TCP 重传。
 - Windows 需要管理员；Linux 需要 root 或 `CAP_NET_ADMIN`。
 - 房间密码会保存在 GUI 本地配置中；不要在共享机器上保存敏感房间。

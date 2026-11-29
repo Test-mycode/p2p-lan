@@ -871,7 +871,13 @@ mod app {
                     .on_hover_text("已知/手动保持/近期有数据的链路发送保活包");
                     ui.end_row();
                     ui.label("WAN 发现");
-                    ui.checkbox(&mut self.wan_discovery, "实验：coordinator advert 发现");
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(
+                            &mut self.wan_discovery,
+                            "暂不可用：等上游接收分发修复",
+                        ),
+                    );
                     ui.end_row();
                     ui.label("多房间 JSON");
                     ui.add(

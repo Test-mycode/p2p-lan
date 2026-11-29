@@ -64,7 +64,8 @@ struct Args {
     /// Join as a relay/hole-punch node without creating a TUN.
     #[arg(long)]
     relay_only: bool,
-    /// Opt in to WAN coordinator advert discovery.
+    /// Temporarily disabled: WAN coordinator FOAF competes with the
+    /// GossipRuntime receive loop. Accepted for command compatibility.
     #[arg(long)]
     wan_discovery: bool,
     /// Optional JSON status snapshot path.
