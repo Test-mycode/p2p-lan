@@ -5,7 +5,6 @@ use crate::command::{CoreCommand, RoomCommand};
 use crate::config::{CoreConfig, RoomSpec};
 use crate::identity;
 use crate::node_auth::NodeAuth;
-use crate::protocol::room_id;
 use crate::registry::ConnectionRegistry;
 use crate::room_manager::RoomManager;
 use crate::status::{Phase, Status, StatusHandle, clear_error, set_error, set_phase};
@@ -13,9 +12,7 @@ use ant_quic::P2pEndpoint;
 use anyhow::{Context, Result};
 use saorsa_gossip::coordinator::{CoordinatorRoles, NatClass};
 use saorsa_gossip::runtime::{GossipRuntime, GossipRuntimeBuilder};
-use saorsa_gossip::transport::{
-    GossipStreamType, GossipTransport, UdpTransportAdapter, UdpTransportAdapterConfig,
-};
+use saorsa_gossip::transport::{GossipTransport, UdpTransportAdapter, UdpTransportAdapterConfig};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -141,8 +138,6 @@ pub async fn run_core(
     set_phase(&status, Phase::Joining);
 
     let specs = config.room_specs();
-    let first_room = room_id(&specs[0].room, &specs[0].password);
-    let room_hex: String = first_room.iter().map(|b| format!("{b:02x}")).collect();
 
     let identity = identity::load_or_generate()?;
     let mut known_peers = config.peers.clone();
@@ -154,10 +149,7 @@ pub async fn run_core(
         .with_keypair(
             identity.public_key().to_vec(),
             identity.secret_key().to_vec(),
-        )
-        .with_mdns_enabled(true)
-        .with_mdns_namespace(format!("p2p-lan-{room_hex}"))
-        .with_port_mapping_enabled(true);
+        );
     let transport = Arc::new(
         UdpTransportAdapter::with_config(transport_config, None)
             .await
@@ -179,17 +171,14 @@ pub async fn run_core(
         config.node_password.clone(),
     );
     auth.spawn();
+    gossip.set_bulk_handler(auth.clone()).await;
+    let runtime_handle = gossip.start().context("start gossip receive loop")?;
     spawn_membership_sync(
         Arc::clone(&transport),
         Arc::clone(&gossip),
         Arc::clone(&auth),
     );
     spawn_seed_connectors(Arc::clone(&transport), known_peers);
-    spawn_pubsub_pump(
-        Arc::clone(&transport),
-        Arc::clone(&gossip),
-        Arc::clone(&auth),
-    );
     let listen = endpoint.local_addr();
     let derived = derive_advertise(&config, &endpoint).await;
     let local_addrs = Arc::new(RwLock::new(LocalAddrs::new(
@@ -299,6 +288,7 @@ pub async fn run_core(
     }
 
     wait_shutdown(shutdown).await;
+    runtime_handle.shutdown().await;
     set_phase(&status, Phase::Stopped);
     Ok(())
 }
@@ -312,42 +302,6 @@ async fn wait_shutdown(mut rx: watch::Receiver<bool>) {
             return;
         }
     }
-}
-
-fn spawn_pubsub_pump(
-    transport: Arc<UdpTransportAdapter>,
-    runtime: Arc<GossipRuntime>,
-    auth: Arc<NodeAuth>,
-) {
-    tokio::spawn(async move {
-        loop {
-            match transport.receive_message().await {
-                Ok((peer, stream, data)) => match stream {
-                    GossipStreamType::PubSub => {
-                        let pubsub = runtime.pubsub.read().await;
-                        if let Err(err) = pubsub.handle_message(peer, data).await {
-                            tracing::warn!(%err, "pubsub handle_message failed");
-                        }
-                    }
-                    GossipStreamType::Membership => {
-                        let membership = runtime.membership.read().await;
-                        if let Err(err) = membership.dispatch_message(peer, data.as_ref()).await {
-                            tracing::warn!(%err, "membership dispatch failed");
-                        }
-                    }
-                    GossipStreamType::Bulk => {
-                        if !auth.handle_bulk(peer, data.as_ref()).await {
-                            tracing::debug!(%peer, "ignored non-auth bulk message");
-                        }
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!(%err, "gossip transport receiver ended");
-                    break;
-                }
-            }
-        }
-    });
 }
 
 fn spawn_membership_sync(

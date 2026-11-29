@@ -184,7 +184,6 @@ MTU 默认 1100，是为了给 IPv4/IPv6 和树中继留余量。只有在确认
 ```text
 src/           核心库和 CLI
 gui/           egui GUI
-vendor/        本地 patched 的 saorsa-gossip transport/membership
 tests/         集成测试
 docs/          设计、部署和排障文档
 assets/        内嵌的 Wintun DLL 等资源
@@ -205,6 +204,7 @@ deploy/        systemd/服务示例（本地凭证文件不提交）
 ## 当前限制
 
 - 仅 IPv4；没有 DHCP，使用自动 IPAM 或固定 IP。
+- 已知问题：ant-quic 局域网 mDNS 默认开启，当前无法配置 namespace 或关闭；同一局域网的多个房间/实例可能自动建立 transport 连接。房间控制面仍由 topic/key 隔离，但多房间 mDNS 隔离不可用。UPnP 也默认开启且当前无法关闭。
 - 子网代理、端口转发、`name.p2p` 名称解析尚未实现，只有设计文档。
 - WAN coordinator 发现仍是实验性；跨公网场景建议显式配置 known peer。
 - 公网高丢包链路上 relay 性能有限；TCP 性能取决于端到端 TCP 重传。
@@ -216,7 +216,7 @@ deploy/        systemd/服务示例（本地凭证文件不提交）
 
 - [多房间、单端口与节点准入设计](docs/多房间单端口与节点准入设计.md)
 - [子网代理、端口转发、名称访问可行性](docs/子网代理_端口转发_名称访问_可行性.md)
-- [vendor 改动与绕开评估](docs/vendor-改动与绕开评估.md)
+- [已知问题与后续处理](docs/已知问题与后续处理.md)
 
 ## 安全提示
 

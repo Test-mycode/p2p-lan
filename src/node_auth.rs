@@ -10,7 +10,9 @@ use anyhow::{Context, Result};
 use argon2::Argon2;
 use bytes::Bytes;
 use rand::RngCore;
-use saorsa_gossip::transport::{GossipStreamType, GossipTransport, UdpTransportAdapter};
+use saorsa_gossip::transport::{
+    BulkHandler, GossipStreamType, GossipTransport, LinkResult, UdpTransportAdapter,
+};
 use saorsa_gossip::types::PeerId as GossipPeerId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -128,7 +130,7 @@ impl NodeAuth {
     }
 
     /// Send an AuthHello to a peer. The peer's AuthResp is processed by
-    /// `handle_bulk` from the transport pump.
+    /// `handle_auth_bulk` from the runtime bulk handler.
     pub async fn send_hello(&self, peer: GossipPeerId) -> Result<()> {
         // The hello key identifies the *sender*; the receiver derives the same
         // key from the claimed peer ID.
@@ -154,7 +156,7 @@ impl NodeAuth {
     }
 
     /// Process a Bulk-stream auth frame. Returns true when it was an auth frame.
-    pub async fn handle_bulk(&self, from: GossipPeerId, data: &[u8]) -> bool {
+    pub async fn handle_auth_bulk(&self, from: GossipPeerId, data: &[u8]) -> bool {
         let Some(msg) = decode(data) else {
             return false;
         };
@@ -286,6 +288,15 @@ impl NodeAuth {
                 tokio::time::sleep(TICK).await;
             }
         });
+    }
+}
+
+#[async_trait::async_trait]
+impl BulkHandler for NodeAuth {
+    async fn handle_bulk(&self, peer: ant_quic::PeerId, data: Bytes) -> LinkResult<Option<Bytes>> {
+        let peer = GossipPeerId::new(peer.0);
+        NodeAuth::handle_auth_bulk(self, peer, data.as_ref()).await;
+        Ok(None)
     }
 }
 
