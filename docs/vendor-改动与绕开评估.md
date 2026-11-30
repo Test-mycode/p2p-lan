@@ -5,7 +5,7 @@
 
 ## 背景
 
-0.7.2 升级时曾保留 `saorsa-gossip-transport` 的 mDNS/UPnP 透传 patch，用于：
+0.7.x 升级时曾保留 `saorsa-gossip-transport` 的 mDNS/UPnP 透传 patch，用于：
 
 - 每个房间独立 mDNS namespace；
 - 关闭/开启 UPnP。
@@ -14,7 +14,7 @@
 
 ## 当前行为
 
-上游 `saorsa-gossip-transport 0.7.2` 的 `UdpTransportAdapterConfig` 不暴露 mDNS/UPnP 配置，因此使用 ant-quic `NodeConfig` 默认值：
+上游 `saorsa-gossip-transport 0.7.4` 的 `UdpTransportAdapterConfig` 不暴露 mDNS/UPnP 配置，因此使用 ant-quic `NodeConfig` 默认值：
 
 - `mdns_enabled = None` -> ant-quic 当前默认 **开启 mDNS，并自动连接**；
 - `mdns_namespace = None` -> **没有 namespace 隔离**，同一局域网所有 ant-quic 服务都可能成为拨号候选；
@@ -34,7 +34,7 @@
 
 ## 依赖版本
 
-- `ant-quic = "0.32"`（实际解析 0.32.0）
-- `saorsa-gossip = "0.7"`（实际解析 0.7.2）
+- `ant-quic = "0.34"`（实际解析 0.34.0）
+- `saorsa-gossip = "0.7"`（实际解析 0.7.4）
 - `saorsa-pqc = "0.5"`（实际解析 0.5.2）
-- `saorsa-gossip 0.7.2` façade 自身仍精确 pin `ant-quic = "=0.32.0"`；彻底去掉需 fork/vendor façade。
+- `saorsa-gossip 0.7.4` façade 自身仍精确 pin `ant-quic = "=0.34.0"`；彻底去掉需 fork/vendor façade。

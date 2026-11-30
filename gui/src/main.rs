@@ -433,10 +433,12 @@ mod app {
             let saved = load_fields();
             let (menu_tx, menu_rx) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
-            tray_icon::menu::MenuEvent::set_event_handler(Some(move |event| {
-                let _ = menu_tx.send(event);
-                ctx.request_repaint();
-            }));
+            tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(
+                move |event| {
+                    let _ = menu_tx.send(event);
+                    ctx.request_repaint();
+                },
+            )));
             Self {
                 room: saved
                     .as_ref()

@@ -9,7 +9,7 @@ use crate::protocol::mac;
 use anyhow::{Context, Result};
 use argon2::Argon2;
 use bytes::Bytes;
-use rand::RngCore;
+use rand::Rng;
 use saorsa_gossip::transport::{
     BulkHandler, GossipStreamType, GossipTransport, LinkResult, UdpTransportAdapter,
 };
@@ -138,7 +138,7 @@ impl NodeAuth {
             return Ok(());
         };
         let mut nonce = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let mac = hello_mac(&key, &self.local, &peer.to_bytes(), &nonce);
         if let Ok(mut pending) = self.pending.lock() {
             pending.insert(peer.to_bytes(), nonce);

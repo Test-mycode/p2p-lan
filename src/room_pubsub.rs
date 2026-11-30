@@ -17,7 +17,7 @@ use crate::status::{Phase, StatusHandle, TreeStatus, clear_error, set_error, set
 use crate::tree::{MAX_ADVERT_HOPS, TreeState, has_promotion_quorum};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use rand::RngCore;
+use rand::Rng;
 use saorsa_gossip::runtime::GossipRuntime;
 use saorsa_gossip::types::{PeerId as GossipPeerId, TopicId};
 use std::collections::HashMap;
@@ -197,7 +197,7 @@ impl RoomPubSub {
 
             self.wait_for_seed().await?;
             let mut nonce = [0u8; 16];
-            rand::thread_rng().fill_bytes(&mut nonce);
+            rand::rng().fill_bytes(&mut nonce);
             let mac = join_req_mac(
                 &self.ctx.key,
                 &self.ctx.room,
@@ -434,7 +434,7 @@ impl RoomPubSub {
                 && let Some(parent) = tree.parent
             {
                 let mut nonce = [0u8; 16];
-                rand::thread_rng().fill_bytes(&mut nonce);
+                rand::rng().fill_bytes(&mut nonce);
                 tree.record_ping(parent, nonce, now);
                 ping = Some((parent, nonce));
             }
@@ -505,7 +505,7 @@ impl RoomPubSub {
                 && let Some((root, epoch)) = tree.offer_for(parent)
             {
                 let mut nonce = [0u8; 16];
-                rand::thread_rng().fill_bytes(&mut nonce);
+                rand::rng().fill_bytes(&mut nonce);
                 tree.record_join(parent, nonce, now);
                 join = Some((parent, root, epoch, nonce));
             }

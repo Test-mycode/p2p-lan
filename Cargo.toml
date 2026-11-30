@@ -12,7 +12,7 @@ name = "p2p_lan"
 path = "src/lib.rs"
 
 [dependencies]
-ant-quic = "0.32"
+ant-quic = "0.34"
 anyhow = "1"
 argon2 = "0.6"
 async-trait = "0.1"
