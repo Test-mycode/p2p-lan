@@ -5,8 +5,9 @@
 
 use crate::addrs::order_candidates;
 use ant_quic::high_level::Connection;
-use ant_quic::{P2pEndpoint, PeerId, StrategyConfig, VarInt};
+use ant_quic::{LinkConn, P2pEndpoint, P2pLinkConn, PeerId, StrategyConfig};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,7 +21,9 @@ pub struct InboundDatagram {
 }
 
 pub struct ConnEntry {
-    pub conn: Connection,
+    /// DatagramMux-aware connection wrapper. Always send/read application
+    /// datagrams through `LinkConn`, never raw `Connection` datagrams.
+    pub conn: Arc<P2pLinkConn>,
     pub last_used: Instant,
     pub persistent: bool,
     pub method: String,
@@ -81,6 +84,8 @@ impl ConnectionRegistry {
         persistent: bool,
         method: String,
     ) {
+        let remote = conn.remote_address();
+        let conn = Arc::new(P2pLinkConn::new(conn, peer, remote));
         let (pending, rejected) = {
             let mut st = self.state.lock().await;
             st.dialing.remove(&peer);
@@ -91,7 +96,7 @@ impl ConnectionRegistry {
                 st.conns.insert(
                     peer,
                     ConnEntry {
-                        conn: conn.clone(),
+                        conn: Arc::clone(&conn),
                         last_used: Instant::now(),
                         persistent: persistent || keep,
                         method: method.clone(),
@@ -102,12 +107,13 @@ impl ConnectionRegistry {
         };
         if rejected {
             tracing::info!(peer = %peer.to_hex(), "rejected inbound connection for manually disconnected peer");
-            conn.close(VarInt::from_u32(0), b"disconnected by user");
+            conn.close(0, "disconnected by user");
             return;
         }
 
         tracing::info!(peer = %peer.to_hex(), persistent, method, "peer connection installed");
-        self.spawn_datagram_reader(peer, conn.clone());
+        self.spawn_datagram_reader(peer, Arc::clone(&conn));
+        self.spawn_path_events(peer, Arc::clone(&conn));
 
         for packet in pending {
             if let Err(err) = conn.send_datagram(packet) {
@@ -117,40 +123,77 @@ impl ConnectionRegistry {
         }
     }
 
-    fn spawn_datagram_reader(self: &Arc<Self>, peer: PeerId, conn: Connection) {
+    fn spawn_datagram_reader(self: &Arc<Self>, peer: PeerId, conn: Arc<P2pLinkConn>) {
         let tx = self.inbound_tx.clone();
         let registry = Arc::clone(self);
         tokio::spawn(async move {
+            // `recv_datagrams` is the DatagramMux-aware path: it prefixes and
+            // strips RFC 9297 Context ID 1, so app datagrams coexist with
+            // MASQUE relay sessions on the same outer connection.
+            let mut stream = conn.recv_datagrams();
+            while let Some(data) = stream.next().await {
+                tracing::debug!(peer = %peer.to_hex(), bytes = data.len(), "inbound datagram received");
+                // One-byte zero frames are our link heartbeats. Any larger
+                // datagram is real room traffic and refreshes the reconnect window.
+                if data.len() > 1 {
+                    registry
+                        .state
+                        .lock()
+                        .await
+                        .active
+                        .insert(peer, Instant::now());
+                }
+                if tx
+                    .send(InboundDatagram {
+                        peer,
+                        packet: data.to_vec(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            tracing::info!(peer = %peer.to_hex(), "datagram stream ended");
+        });
+    }
+
+    fn spawn_path_events(self: &Arc<Self>, peer: PeerId, conn: Arc<P2pLinkConn>) {
+        let mut migrations = conn.inner().subscribe_path_migrations();
+        let mut drains = conn.inner().subscribe_virtual_route_drains();
+        let registry = Arc::clone(self);
+        tokio::spawn(async move {
             loop {
-                match conn.read_datagram().await {
-                    Ok(data) => {
-                        tracing::debug!(peer = %peer.to_hex(), bytes = data.len(), "inbound datagram received");
-                        // One-byte zero frames are our link heartbeats. Any
-                        // larger datagram is real room traffic and refreshes
-                        // the reconnect window.
-                        if data.len() > 1 {
-                            registry
-                                .state
-                                .lock()
-                                .await
-                                .active
-                                .insert(peer, Instant::now());
+                tokio::select! {
+                    event = migrations.recv() => match event {
+                        Ok(info) => {
+                            tracing::info!(
+                                peer = %peer.to_hex(),
+                                old = %info.old_remote,
+                                new = %info.new_remote,
+                                via_relay = info.via_relay,
+                                rolled_back = info.rolled_back,
+                                "connection path migrated"
+                            );
+                            if !info.via_relay && !info.rolled_back {
+                                let mut st = registry.state.lock().await;
+                                if let Some(entry) = st.conns.get_mut(&peer) {
+                                    entry.method = "Direct(migrated)".to_owned();
+                                }
+                            }
                         }
-                        if tx
-                            .send(InboundDatagram {
-                                peer,
-                                packet: data.to_vec(),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(peer = %peer.to_hex(), skipped, "path migration events lagged");
                         }
-                    }
-                    Err(err) => {
-                        tracing::info!(peer = %peer.to_hex(), %err, "datagram reader ended");
-                        return;
-                    }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    },
+                    addr = drains.recv() => match addr {
+                        Ok(addr) => {
+                            tracing::debug!(peer = %peer.to_hex(), %addr, "virtual relay route drained");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    },
                 }
             }
         });
@@ -176,7 +219,7 @@ impl ConnectionRegistry {
             if let Some(coordinator) = coordinator {
                 st.coordinators.insert(peer, coordinator);
             }
-            if st.conns.get(&peer).is_some_and(|e| !e.conn.is_alive()) {
+            if st.conns.get(&peer).is_some_and(|e| !e.conn.is_open()) {
                 st.conns.remove(&peer);
             }
             if let Some(entry) = st.conns.get_mut(&peer) {
@@ -286,7 +329,11 @@ impl ConnectionRegistry {
             if st.suppressed.contains(&peer) {
                 false
             } else {
-                if st.conns.get(&peer).is_some_and(|entry| !entry.conn.is_alive()) {
+                if st
+                    .conns
+                    .get(&peer)
+                    .is_some_and(|entry| !entry.conn.is_open())
+                {
                     st.conns.remove(&peer);
                 }
                 if st.conns.contains_key(&peer) || st.dialing.contains(&peer) {
@@ -500,7 +547,7 @@ impl ConnectionRegistry {
             }
             if let Some(entry) = st.conns.get_mut(&peer) {
                 entry.persistent = true;
-                entry.conn.is_alive()
+                entry.conn.is_open()
             } else {
                 false
             }
@@ -580,8 +627,11 @@ impl ConnectionRegistry {
                 for (peer, _persistent) in peers {
                     let (conn, last_used) = {
                         let st = me.state.lock().await;
-                        let entry = st.conns.get(&peer).filter(|entry| entry.conn.is_alive());
-                        (entry.map(|entry| entry.conn.clone()), entry.map(|entry| entry.last_used))
+                        let entry = st.conns.get(&peer).filter(|entry| entry.conn.is_open());
+                        (
+                            entry.map(|entry| entry.conn.clone()),
+                            entry.map(|entry| entry.last_used),
+                        )
                     };
                     if let Some(conn) = conn {
                         // Real traffic already keeps the NAT mapping warm.
@@ -609,7 +659,7 @@ impl ConnectionRegistry {
                     st.conns
                         .iter()
                         .filter(|(_, e)| {
-                            e.conn.is_alive()
+                            e.conn.is_open()
                                 && (e.method == "HolePunch" || is_relay_method(&e.method))
                         })
                         .map(|(peer, _)| *peer)
@@ -630,7 +680,7 @@ impl ConnectionRegistry {
             }
             let old = match st.conns.get(&peer) {
                 Some(entry)
-                    if entry.conn.is_alive()
+                    if entry.conn.is_open()
                         && (entry.method == "HolePunch" || is_relay_method(&entry.method)) =>
                 {
                     entry.conn.clone()
@@ -672,7 +722,7 @@ impl ConnectionRegistry {
             if let Ok(Some(conn)) = self.endpoint.get_quic_connection(&peer) {
                 let keep = self.state.lock().await.keep.contains(&peer);
                 self.add_connection(peer, conn, keep, method).await;
-                old.close(VarInt::from_u32(0), b"upgrade to direct");
+                old.close(0, "upgrade to direct");
                 tracing::info!(peer = %peer.to_hex(), addr = %addr, "upgraded to Direct");
                 upgraded = true;
                 break;
@@ -688,7 +738,7 @@ impl ConnectionRegistry {
             .await
             .conns
             .iter()
-            .filter(|(_, e)| e.conn.is_alive())
+            .filter(|(_, e)| e.conn.is_open())
             .map(|(p, e)| (*p, e.method.clone()))
             .collect()
     }
@@ -699,7 +749,7 @@ impl ConnectionRegistry {
             .await
             .conns
             .get(peer)
-            .is_some_and(|e| e.conn.is_alive())
+            .is_some_and(|e| e.conn.is_open())
     }
 }
 

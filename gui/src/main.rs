@@ -802,7 +802,7 @@ mod app {
             egui::Panel::bottom("log_panel")
                 .resizable(true)
                 .default_size(220.0)
-                .show_inside(root, |ui| {
+                .show(root, |ui| {
                     ui.label("日志");
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
@@ -817,7 +817,7 @@ mod app {
             egui::Panel::left("control_panel")
                 .resizable(true)
                 .default_size(430.0)
-                .show_inside(root, |ui| {
+                .show(root, |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -1047,7 +1047,7 @@ mod app {
                         });
                 });
 
-            egui::CentralPanel::default().show_inside(root, |ui| {
+            egui::CentralPanel::default().show(root, |ui| {
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {

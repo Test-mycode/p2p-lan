@@ -144,11 +144,10 @@ pub async fn run_core(
     known_peers.dedup();
     // Seed connections are owned here, not by the transport's sequential
     // known-peer loop, so one dead seed cannot delay the others.
-    let transport_config = UdpTransportAdapterConfig::new(config.listen, Vec::new())
-        .with_keypair(
-            identity.public_key().to_vec(),
-            identity.secret_key().to_vec(),
-        );
+    let transport_config = UdpTransportAdapterConfig::new(config.listen, Vec::new()).with_keypair(
+        identity.public_key().to_vec(),
+        identity.secret_key().to_vec(),
+    );
     let transport = Arc::new(
         UdpTransportAdapter::with_config(transport_config, None)
             .await

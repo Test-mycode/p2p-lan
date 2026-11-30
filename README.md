@@ -35,7 +35,7 @@ flowchart TB
     AQ --> NET[UDP / NAT traversal / relay]
 ```
 
-数据面使用 **QUIC datagram 承载原始 IPv4 包**，不新增 QUIC 应用流；TCP 的重传、排序和窗口由端到端 TCP 自己完成。控制面使用 saorsa-gossip 的 PubSub、membership 和现有控制流。
+数据面使用 **ant-quic `LinkConn` 的 QUIC datagram 承载原始 IPv4 包**，走 `DatagramMuxV1`（RFC 9297 Context ID 1），不新增应用流；TCP 的重传、排序和窗口由端到端 TCP 自己完成。控制面使用 saorsa-gossip 的 PubSub、membership 和现有控制流。
 
 ### 安全模型
 
@@ -195,7 +195,7 @@ deploy/        systemd/服务示例（本地凭证文件不提交）
 - `room_pubsub.rs`：房间加入、roster、heartbeat、控制树消息。
 - `room_manager.rs`：多房间生命周期、入站 datagram 分发、relay。
 - `room_dataplane.rs`：TUN 读写、目标 peer 选择、relay 回退。
-- `registry.rs`：每 peer 唯一 datagram reader、懒连接、keep/pending。
+- `registry.rs`：每 peer 唯一 LinkConn datagram reader、懒连接、keep/pending、路径迁移事件。
 - `protocol.rs`：房间 key、AEAD、roster、IPAM、MAC。
 - `node_auth.rs`：节点密码准入。
 - `tree.rs`：控制树、parent/backup、故障切换。
@@ -217,6 +217,7 @@ deploy/        systemd/服务示例（本地凭证文件不提交）
 - [多房间、单端口与节点准入设计](docs/多房间单端口与节点准入设计.md)
 - [子网代理、端口转发、名称访问可行性](docs/子网代理_端口转发_名称访问_可行性.md)
 - [已知问题与后续处理](docs/已知问题与后续处理.md)
+- [ant-quic 0.32 新特性使用状态](docs/ant-quic-0.32-特性使用.md)
 
 ## 安全提示
 
