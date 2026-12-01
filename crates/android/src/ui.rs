@@ -6,16 +6,24 @@
 //!    running room through `CoreHandle::attach_tun`.
 
 use crate::{
-    CoreConfig, CoreHandle, Phase, RoomSpec, attach_tun, clear_tun_fd, default_node_name,
-    resolve_endpoints, start,
+    CoreConfig, CoreHandle, MemberStatus, Phase, RoomSpec, Status, attach_tun, clear_logs, clear_tun_fd,
+    default_node_name, log_lines, resolve_endpoints, start,
 };
 use crate::platform::VpnBridge;
 use anyhow::{Context, Result, bail};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Input,
+    Online,
+    Logs,
+}
 
 pub struct AndroidAppUi {
     config_path: Option<PathBuf>,
@@ -29,10 +37,16 @@ pub struct AndroidAppUi {
     attach_sent: bool,
     attached: bool,
     last_poll: Option<Instant>,
+    tab: Tab,
     room: String,
     password: String,
     known: String,
     node_name: String,
+    node_password: String,
+    advertise: String,
+    relay_nodes: String,
+    tree_root: bool,
+    keepalive_secs: u64,
     local_ip: String,
     subnet: String,
     mtu: u16,
@@ -64,6 +78,23 @@ impl AndroidAppUi {
         let room = saved.as_ref().map(|saved| saved.room.clone()).unwrap_or_default();
         let password = saved.as_ref().map(|saved| saved.password.clone()).unwrap_or_default();
         let known = saved.as_ref().map(|saved| saved.known.clone()).unwrap_or_default();
+        let node_password = saved
+            .as_ref()
+            .map(|saved| saved.node_password.clone())
+            .unwrap_or_default();
+        let advertise = saved
+            .as_ref()
+            .map(|saved| saved.advertise.clone())
+            .unwrap_or_default();
+        let relay_nodes = saved
+            .as_ref()
+            .map(|saved| saved.relay_nodes.clone())
+            .unwrap_or_default();
+        let tree_root = saved.as_ref().is_some_and(|saved| saved.tree_root);
+        let keepalive_secs = saved
+            .as_ref()
+            .and_then(|saved| (saved.keepalive_secs != 0).then_some(saved.keepalive_secs))
+            .unwrap_or(5);
         let local_ip = saved
             .as_ref()
             .map(|saved| saved.local_ip.clone())
@@ -89,10 +120,16 @@ impl AndroidAppUi {
             attach_sent: false,
             attached: false,
             last_poll: None,
+            tab: Tab::Input,
             room,
             password,
             known,
             node_name,
+            node_password,
+            advertise,
+            relay_nodes,
+            tree_root,
+            keepalive_secs,
             local_ip,
             subnet,
             mtu,
@@ -110,6 +147,11 @@ impl AndroidAppUi {
             room: self.room.clone(),
             password: self.password.clone(),
             known: self.known.clone(),
+            node_password: self.node_password.clone(),
+            advertise: self.advertise.clone(),
+            relay_nodes: self.relay_nodes.clone(),
+            tree_root: self.tree_root,
+            keepalive_secs: self.keepalive_secs,
             local_ip: self.local_ip.clone(),
             subnet: self.subnet.clone(),
             mtu: self.mtu,
@@ -137,6 +179,23 @@ impl AndroidAppUi {
             bail!("本机虚拟 IP {} 不在子网 {}/{} 内", ip, net, prefix);
         }
         let peers = resolve_endpoints(&[self.known.clone()])?;
+        let relay_nodes = resolve_endpoints(&[self.relay_nodes.clone()])?;
+        let node_password = {
+            let value = self.node_password.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        let advertise = {
+            let value = self.advertise.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(
+                    value
+                        .parse::<SocketAddr>()
+                        .with_context(|| format!("advertise 地址无效: {value}"))?,
+                )
+            }
+        };
         let room = self.room.trim().to_owned();
         let spec = RoomSpec {
             room: room.clone(),
@@ -145,7 +204,7 @@ impl AndroidAppUi {
             subnet: format!("{net}/{prefix}"),
             tun_name: "android".to_owned(),
             mtu: self.mtu,
-            tree_root: false,
+            tree_root: self.tree_root,
             max_tree_children: 8,
             observer_parents: 1,
             relay_only: false,
@@ -158,6 +217,11 @@ impl AndroidAppUi {
             node_name: self.node_name.trim().to_owned(),
             ip,
             peers,
+            node_password,
+            advertise,
+            relay_nodes,
+            keepalive_secs: self.keepalive_secs,
+            tree_root: self.tree_root,
             tun_name: "android".to_owned(),
             mtu: self.mtu,
             subnet: format!("{net}/{prefix}"),
@@ -342,12 +406,333 @@ impl AndroidAppUi {
             tracing::warn!(%err, "stop VpnService failed");
         }
     }
+
+    fn current_status(&self) -> Option<Status> {
+        self.core
+            .as_ref()
+            .and_then(|core| core.status.read().ok().map(|status| status.clone()))
+    }
+
+    fn tab_input(&mut self, ui: &mut egui::Ui, fields_changed: &mut bool) {
+        let status = self.current_status();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("信息输入");
+            ui.label("先加入房间取得虚拟 IP，再建立 VpnService。虚拟 IP 留空表示自动 IPAM。");
+            ui.add_space(8.0);
+            egui::Grid::new("android_input_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("节点名");
+                    *fields_changed |= ui.text_edit_singleline(&mut self.node_name).changed();
+                    ui.end_row();
+
+                    ui.label("房间号");
+                    *fields_changed |= ui.text_edit_singleline(&mut self.room).changed();
+                    ui.end_row();
+
+                    ui.label("房间密码");
+                    *fields_changed |= ui
+                        .add(egui::TextEdit::singleline(&mut self.password).password(true))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("已知节点");
+                    *fields_changed |= ui
+                        .add(
+                            egui::TextEdit::multiline(&mut self.known)
+                                .desired_rows(2)
+                                .hint_text("host:port，每行一个或逗号/空格分隔"),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("节点密码");
+                    *fields_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.node_password)
+                                .password(true)
+                                .hint_text("公网节点要求准入时填写"),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("advertise");
+                    *fields_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.advertise)
+                                .hint_text("仅真实 UDP 端口转发时填写"),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("控制树 root");
+                    *fields_changed |= ui
+                        .checkbox(&mut self.tree_root, "作为 M3 控制树 root 候选")
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("relay 节点");
+                    *fields_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.relay_nodes)
+                                .hint_text("host:port，可选"),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("虚拟 IP（空=自动）");
+                    *fields_changed |= ui.text_edit_singleline(&mut self.local_ip).changed();
+                    ui.end_row();
+
+                    ui.label("子网");
+                    *fields_changed |= ui.text_edit_singleline(&mut self.subnet).changed();
+                    ui.end_row();
+
+                    ui.label("MTU");
+                    *fields_changed |= ui
+                        .add(egui::DragValue::new(&mut self.mtu).range(576..=1400))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label("链路心跳(秒)");
+                    *fields_changed |= ui
+                        .add(egui::DragValue::new(&mut self.keepalive_secs).range(1..=60))
+                        .changed();
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.core.is_none(), egui::Button::new("连接"))
+                    .clicked()
+                {
+                    self.connect();
+                }
+                if ui
+                    .add_enabled(self.core.is_some(), egui::Button::new("停止"))
+                    .clicked()
+                {
+                    self.stop();
+                }
+            });
+            ui.add_space(8.0);
+            if let Some(error) = &self.error {
+                ui.colored_label(egui::Color32::from_rgb(200, 60, 60), error);
+            }
+            ui.label(&self.notice);
+            if let Some(bridge_error) = &self.bridge_error {
+                ui.colored_label(egui::Color32::from_rgb(200, 60, 60), bridge_error);
+            }
+            if let Some(status) = &status {
+                ui.separator();
+                ui.strong("运行状态");
+                show_status_summary(ui, status);
+            }
+        });
+    }
+
+    fn tab_online(&mut self, ui: &mut egui::Ui) {
+        let Some(status) = self.current_status() else {
+            ui.heading("在线列表");
+            ui.label("核心未启动。请先在“信息输入”页连接。");
+            return;
+        };
+        egui::ScrollArea::both().show(ui, |ui| {
+            ui.heading("在线列表");
+            show_status_summary(ui, &status);
+            for room in &status.rooms {
+                ui.separator();
+                show_room_summary(ui, room);
+            }
+            ui.separator();
+            ui.strong(format!("成员 ({})", status.members.len()));
+            if status.members.is_empty() {
+                ui.label("暂无成员；等待 roster/心跳。");
+                return;
+            }
+            let Some(core) = &self.core else {
+                return;
+            };
+            egui::Grid::new("android_members_grid")
+                .striped(true)
+                .num_columns(7)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("操作");
+                    ui.strong("名称");
+                    ui.strong("IP");
+                    ui.strong("状态");
+                    ui.strong("路径");
+                    ui.strong("Peer");
+                    ui.strong("地址");
+                    ui.end_row();
+
+                    for member in &status.members {
+                        let is_self = status
+                            .assigned
+                            .map(|ip| ip.to_string())
+                            .as_deref()
+                            == Some(member.ip.as_str());
+                        let (state, color) = member_state(member, is_self);
+                        if is_self {
+                            ui.label("-");
+                        } else if member.kept {
+                            if ui.button("断开").clicked() {
+                                core.disconnect_peer(&member.peer);
+                            }
+                        } else if member.connected {
+                            if ui.button("保持").clicked() {
+                                core.connect_peer(&member.peer);
+                            }
+                        } else if ui.button("连接").clicked() {
+                            core.connect_peer(&member.peer);
+                        }
+
+                        ui.monospace(&member.name).on_hover_text(&member.name);
+                        ui.monospace(&member.ip);
+                        ui.colored_label(color, state);
+                        let path = member
+                            .method
+                            .as_deref()
+                            .or_else(|| member.relayed.then_some("relay"));
+                        ui.monospace(path.unwrap_or("-"));
+                        ui.monospace(short_peer(&member.peer))
+                            .on_hover_text(&member.peer);
+                        if member.addrs.is_empty() {
+                            ui.monospace("-");
+                        } else {
+                            ui.monospace(member.addrs.join("\n"));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    fn tab_logs(&mut self, ui: &mut egui::Ui) {
+        let lines = log_lines();
+        ui.horizontal(|ui| {
+            ui.heading("日志");
+            ui.label(format!("{} 行（最近 1000 行）", lines.len()));
+            if ui.button("清空").clicked() {
+                clear_logs();
+            }
+        });
+        ui.label("包含核心 tracing 输出；仅保存在内存中。");
+        ui.separator();
+        if lines.is_empty() {
+            ui.label("暂无日志。");
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &lines {
+                    ui.monospace(line);
+                }
+            });
+    }
+}
+
+fn short_peer(peer: &str) -> &str {
+    if peer.len() > 16 { &peer[..16] } else { peer }
+}
+
+fn member_state(member: &MemberStatus, is_self: bool) -> (&'static str, egui::Color32) {
+    if is_self {
+        ("self", egui::Color32::GRAY)
+    } else if member.kept && member.connected {
+        ("保持中", egui::Color32::from_rgb(60, 160, 80))
+    } else if member.kept && member.relayed {
+        ("中继保持", egui::Color32::YELLOW)
+    } else if member.kept {
+        ("连接中", egui::Color32::YELLOW)
+    } else if member.connected {
+        ("临时连接", egui::Color32::LIGHT_BLUE)
+    } else if member.relayed {
+        ("中继", egui::Color32::LIGHT_BLUE)
+    } else {
+        ("known", egui::Color32::GRAY)
+    }
+}
+
+fn show_status_summary(ui: &mut egui::Ui, status: &Status) {
+    ui.horizontal(|ui| {
+        ui.label("状态");
+        let color = match status.phase {
+            Phase::Online => egui::Color32::from_rgb(60, 160, 80),
+            Phase::Error => egui::Color32::from_rgb(200, 60, 60),
+            _ => egui::Color32::GRAY,
+        };
+        ui.colored_label(color, status.phase.label());
+        if let Some(ip) = status.assigned {
+            ui.label(format!("本机 IP: {ip}"));
+        }
+        ui.label(format!("连接数: {}", status.connections));
+        ui.label(format!(
+            "TUN: {}",
+            if status.tun_attached { "已附加" } else { "未附加" }
+        ));
+    });
+    if let Some(listen) = &status.listen_addr {
+        ui.label(format!("监听: {listen}"));
+    }
+    if let Some(advertise) = &status.advertise_addr {
+        ui.label(format!("advertise: {advertise}"));
+    }
+    if let Some(derived) = &status.derived_addr {
+        ui.label(format!("derived: {derived}"));
+    }
+    if !status.observed_addrs.is_empty() {
+        ui.label(format!("observed: {}", status.observed_addrs.join(", ")));
+    }
+    if let Some(err) = &status.last_error {
+        ui.colored_label(egui::Color32::from_rgb(200, 60, 60), err);
+    }
+}
+
+fn show_room_summary(ui: &mut egui::Ui, room: &crate::RoomStatus) {
+    ui.strong(format!("房间 {}", room.room));
+    ui.horizontal(|ui| {
+        if let Some(ip) = room.assigned {
+            ui.label(format!("IP: {ip}"));
+        }
+        ui.label(format!("连接数: {}", room.connections));
+        ui.label(format!(
+            "TUN: {}",
+            if room.tun_attached { "已附加" } else { "未附加" }
+        ));
+    });
+    let tree = &room.tree;
+    ui.label(format!(
+        "tree root: {}  depth: {}  children: {}  backups: {}  roots: {}",
+        tree.root.as_deref().map(short_peer).unwrap_or("-"),
+        tree.depth,
+        tree.children.len(),
+        tree.backups.len(),
+        tree.roots.len()
+    ));
+    if let Some(parent) = &tree.parent {
+        ui.label(format!("parent: {}", short_peer(parent)));
+    }
+    if !tree.children.is_empty() {
+        ui.label(format!(
+            "children: {}",
+            tree.children
+                .iter()
+                .map(|peer| short_peer(peer))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
 }
 
 impl eframe::App for AndroidAppUi {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
-        if self.core.is_some() {
+        if self.core.is_some() || self.tab == Tab::Logs {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
 
@@ -357,113 +742,18 @@ impl eframe::App for AndroidAppUi {
             .show(ui, |ui| {
                 ui.heading("P2P LAN");
                 ui.label("Android 自动 IPAM 客户端");
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("节点名");
-                        fields_changed |= ui.text_edit_singleline(&mut self.node_name).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("房间号");
-                        fields_changed |= ui.text_edit_singleline(&mut self.room).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("房间密码");
-                        fields_changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.password).password(true))
-                            .changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("已知节点");
-                        fields_changed |= ui.text_edit_singleline(&mut self.known).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("虚拟 IP（空=自动）");
-                        fields_changed |= ui.text_edit_singleline(&mut self.local_ip).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("子网");
-                        fields_changed |= ui.text_edit_singleline(&mut self.subnet).changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("MTU");
-                        fields_changed |= ui
-                        .add(egui::DragValue::new(&mut self.mtu).range(576..=1400))
-                        .changed();
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(self.core.is_none(), egui::Button::new("连接"))
-                            .clicked()
-                        {
-                            self.connect();
-                        }
-                        if ui
-                            .add_enabled(self.core.is_some(), egui::Button::new("停止"))
-                            .clicked()
-                        {
-                            self.stop();
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if let Some(error) = &self.error {
-                        ui.colored_label(egui::Color32::from_rgb(200, 60, 60), error);
-                    }
-                    ui.label(&self.notice);
-                    if let Some(bridge_error) = &self.bridge_error {
-                        ui.colored_label(egui::Color32::from_rgb(200, 60, 60), bridge_error);
-                    }
-                    ui.separator();
-
-                    if let Some(core) = &self.core {
-                        let status = core
-                            .status
-                            .read()
-                            .map(|status| status.clone())
-                            .unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            ui.label("状态");
-                            let color = match status.phase {
-                                Phase::Online => egui::Color32::from_rgb(60, 160, 80),
-                                Phase::Error => egui::Color32::from_rgb(200, 60, 60),
-                                _ => egui::Color32::GRAY,
-                            };
-                            ui.colored_label(color, status.phase.label());
-                        });
-                        if let Some(ip) = status.assigned {
-                            ui.label(format!("分配 IP: {ip}"));
-                        }
-                        ui.label(format!(
-                            "TUN: {}",
-                            if self.attached { "已附加" } else { "未附加" }
-                        ));
-                        if let Some(listen) = &status.listen_addr {
-                            ui.label(format!("监听: {listen}"));
-                        }
-                        if let Some(err) = &status.last_error {
-                            ui.colored_label(egui::Color32::from_rgb(200, 60, 60), err);
-                        }
-                        egui::CollapsingHeader::new(format!("成员 ({})", status.members.len()))
-                            .show(ui, |ui| {
-                                for member in &status.members {
-                                    ui.label(format!(
-                                        "{}  {}  {}{}",
-                                        member.name,
-                                        member.ip,
-                                        if member.connected {
-                                            "直连"
-                                        } else if member.relayed {
-                                            "中继"
-                                        } else {
-                                            "未连接"
-                                        },
-                                        if member.kept { " · 保持" } else { "" }
-                                    ));
-                                }
-                            });
-                    }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Input, "信息输入");
+                    ui.selectable_value(&mut self.tab, Tab::Online, "在线列表");
+                    ui.selectable_value(&mut self.tab, Tab::Logs, "日志");
                 });
+                ui.separator();
+                match self.tab {
+                    Tab::Input => self.tab_input(ui, &mut fields_changed),
+                    Tab::Online => self.tab_online(ui),
+                    Tab::Logs => self.tab_logs(ui),
+                }
             });
         if fields_changed {
             self.save_fields();
@@ -533,6 +823,16 @@ struct SavedFields {
     password: String,
     #[serde(default)]
     known: String,
+    #[serde(default)]
+    node_password: String,
+    #[serde(default)]
+    advertise: String,
+    #[serde(default)]
+    relay_nodes: String,
+    #[serde(default)]
+    tree_root: bool,
+    #[serde(default)]
+    keepalive_secs: u64,
     #[serde(default)]
     local_ip: String,
     #[serde(default)]

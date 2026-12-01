@@ -5,7 +5,11 @@
 //! the local hint so a stale `advertise` port cannot hide the real mapping.
 
 use ant_quic::reachability::{ReachabilityScope, socket_addr_scope};
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+const OBSERVED_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalAddrs {
@@ -16,6 +20,7 @@ pub struct LocalAddrs {
     pub derived: Option<SocketAddr>,
     /// Addresses observed by peers / UPnP.
     pub observed: Vec<SocketAddr>,
+    observed_seen: HashMap<SocketAddr, Instant>,
     pub revision: u64,
 }
 
@@ -31,6 +36,7 @@ impl LocalAddrs {
             advertise,
             derived,
             observed: Vec::new(),
+            observed_seen: HashMap::new(),
             revision: 0,
         };
         out.replace_observed(observed);
@@ -39,13 +45,18 @@ impl LocalAddrs {
 
     /// Update the observed set; returns true when the deduplicated set changed.
     pub fn replace_observed(&mut self, observed: Vec<SocketAddr>) -> bool {
-        let mut observed = observed;
-        dedupe_addrs(&mut observed);
-        observed.sort_by_key(|addr| (scope_rank(*addr), *addr));
-        if self.observed == observed {
+        let now = Instant::now();
+        for addr in observed {
+            self.observed_seen.insert(addr, now);
+        }
+        self.observed_seen
+            .retain(|_, seen| now.duration_since(*seen) <= OBSERVED_TTL);
+        let mut next: Vec<SocketAddr> = self.observed_seen.keys().copied().collect();
+        next.sort_by_key(|addr| (scope_rank(*addr), *addr));
+        if self.observed == next {
             return false;
         }
-        self.observed = observed;
+        self.observed = next;
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -85,6 +96,17 @@ impl LocalAddrs {
     }
 }
 
+/// Keep only public egress observations and drop relay/peer endpoint IPs.
+pub fn filter_observed(
+    addrs: Vec<SocketAddr>,
+    blocked_ips: &HashSet<IpAddr>,
+) -> Vec<SocketAddr> {
+    let mut out = addrs;
+    out.retain(|addr| scope_rank(*addr) == 0 && !blocked_ips.contains(&addr.ip()));
+    dedupe_addrs(&mut out);
+    out
+}
+
 /// Remove duplicate addresses while preserving the caller's priority order.
 pub fn dedupe_addrs(addrs: &mut Vec<SocketAddr>) {
     let mut seen = std::collections::HashSet::new();
@@ -113,10 +135,43 @@ pub fn order_candidates(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     fn addr(ip: [u8; 4], port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port)
+    }
+
+    #[test]
+    fn observed_filter_drops_relay_and_private_addresses() {
+        let relay: IpAddr = "150.158.17.73".parse().unwrap();
+        let blocked: HashSet<IpAddr> = [relay].into_iter().collect();
+        let addrs = vec![
+            addr([39, 144, 107, 223], 6351),
+            SocketAddr::new(
+                IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap()),
+                9000,
+            ),
+            SocketAddr::new(relay, 52120),
+            addr([10, 0, 0, 1], 9000),
+        ];
+        let filtered = filter_observed(addrs, &blocked);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.iter().any(|a| a.is_ipv4()));
+        assert!(filtered.iter().any(|a| a.is_ipv6()));
+        assert!(filtered.iter().all(|a| a.ip() != relay));
+    }
+
+    #[test]
+    fn observed_retains_both_families_between_refreshes() {
+        let v4 = addr([39, 144, 107, 223], 6351);
+        let v6 = SocketAddr::new(
+            IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap()),
+            9000,
+        );
+        let mut local = LocalAddrs::new(None, None, None, vec![v4]);
+        local.replace_observed(vec![v6]);
+        assert!(local.observed.contains(&v4));
+        assert!(local.observed.contains(&v6));
     }
 
     #[test]

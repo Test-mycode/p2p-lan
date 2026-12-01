@@ -1,6 +1,6 @@
 //! Core lifecycle: spawn/stop, endpoint setup, initial join, data plane.
 
-use crate::addrs::LocalAddrs;
+use crate::addrs::{LocalAddrs, filter_observed};
 use crate::command::{CoreCommand, RoomCommand};
 use crate::config::{CoreConfig, RoomSpec};
 use crate::identity;
@@ -12,6 +12,7 @@ use ant_quic::P2pEndpoint;
 use anyhow::{Context, Result};
 use saorsa_gossip::runtime::{GossipRuntime, GossipRuntimeBuilder};
 use saorsa_gossip::transport::{GossipTransport, UdpTransportAdapter, UdpTransportAdapterConfig};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -183,6 +184,14 @@ pub async fn run_core(
         Arc::clone(&gossip),
         Arc::clone(&auth),
     );
+    let blocked_observed_ips: Arc<HashSet<IpAddr>> = Arc::new(
+        config
+            .peers
+            .iter()
+            .chain(config.relay_nodes.iter())
+            .map(|addr| addr.ip())
+            .collect(),
+    );
     spawn_seed_connectors(Arc::clone(&transport), known_peers);
     let listen = endpoint.local_addr();
     let derived = derive_advertise(&config, &endpoint).await;
@@ -190,7 +199,7 @@ pub async fn run_core(
         listen,
         config.advertise,
         Some(derived),
-        endpoint.all_external_addrs(),
+        filter_observed(endpoint.all_external_addrs(), &blocked_observed_ips),
     )));
     let self_addrs = local_addrs
         .read()
@@ -215,6 +224,7 @@ pub async fn run_core(
         Arc::clone(&endpoint),
         Arc::clone(&local_addrs),
         Arc::clone(&status),
+        Arc::clone(&blocked_observed_ips),
     );
 
     let (registry, inbound_rx) = ConnectionRegistry::new(
@@ -387,10 +397,11 @@ fn spawn_local_addr_refresh(
     endpoint: Arc<P2pEndpoint>,
     local_addrs: Arc<RwLock<LocalAddrs>>,
     status: StatusHandle,
+    blocked_ips: Arc<HashSet<IpAddr>>,
 ) {
     tokio::spawn(async move {
         loop {
-            let observed = endpoint.all_external_addrs();
+            let observed = filter_observed(endpoint.all_external_addrs(), &blocked_ips);
             let listen = endpoint.local_addr();
             let changed = {
                 let Ok(mut local) = local_addrs.write() else {

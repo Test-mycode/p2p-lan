@@ -235,7 +235,9 @@ pub(crate) fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8)> {
 }
 
 /// Resolve operator-provided `host:port` / `ip:port` endpoints. DNS names may
-/// return multiple A/AAAA records; all are retained and deduplicated.
+/// return multiple A/AAAA records; prefer one IPv6 address per input, then
+/// fall back to one IPv4 address. This avoids multiple seed connectors for
+/// the same peer when a hostname is dual-stack.
 pub fn resolve_endpoints(inputs: &[String]) -> Result<Vec<SocketAddr>> {
     let mut resolved = Vec::new();
     for input in inputs {
@@ -246,9 +248,11 @@ pub fn resolve_endpoints(inputs: &[String]) -> Result<Vec<SocketAddr>> {
         let addrs: Vec<SocketAddr> = if let Ok(addr) = text.parse() {
             vec![addr]
         } else {
-            text.to_socket_addrs()
+            let addrs: Vec<SocketAddr> = text
+                .to_socket_addrs()
                 .with_context(|| format!("解析节点地址失败: {text}"))?
-                .collect()
+                .collect();
+            prefer_one_ipv6(addrs)
         };
         ensure!(!addrs.is_empty(), "节点地址没有解析结果: {text}");
         resolved.extend(addrs);
@@ -256,6 +260,14 @@ pub fn resolve_endpoints(inputs: &[String]) -> Result<Vec<SocketAddr>> {
     resolved.sort();
     resolved.dedup();
     Ok(resolved)
+}
+
+fn prefer_one_ipv6(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if let Some(addr) = addrs.iter().find(|addr| addr.is_ipv6()) {
+        vec![*addr]
+    } else {
+        addrs.into_iter().take(1).collect()
+    }
 }
 
 #[cfg(test)]
@@ -286,8 +298,17 @@ mod tests {
             "localhost:9000".to_owned(),
         ])
         .unwrap();
-        assert!(resolved.contains(&"127.0.0.1:9000".parse().unwrap()));
         assert!(!resolved.is_empty());
+        assert!(resolved.iter().any(|addr| addr.is_ipv6()));
+    }
+
+    #[test]
+    fn resolver_prefers_ipv6_per_input() {
+        let addrs = vec![
+            "150.158.17.73:4010".parse().unwrap(),
+            "[2402:4e00:c032:8200:4264:8f90:6efa:1]:4010".parse().unwrap(),
+        ];
+        assert_eq!(prefer_one_ipv6(addrs), vec!["[2402:4e00:c032:8200:4264:8f90:6efa:1]:4010".parse().unwrap()]);
     }
 
     #[test]

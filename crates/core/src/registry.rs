@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 
@@ -27,6 +28,7 @@ pub struct ConnEntry {
     pub last_used: Instant,
     pub persistent: bool,
     pub method: String,
+    pub generation: u64,
 }
 
 #[derive(Default)]
@@ -49,6 +51,7 @@ pub struct ConnectionRegistry {
     max_conns: usize,
     pending_limit: usize,
     keepalive: Duration,
+    next_generation: AtomicU64,
 }
 
 const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -72,6 +75,7 @@ impl ConnectionRegistry {
                 max_conns,
                 pending_limit: 8,
                 keepalive,
+                next_generation: AtomicU64::new(1),
             }),
             inbound_rx,
         )
@@ -86,23 +90,47 @@ impl ConnectionRegistry {
     ) {
         let remote = conn.remote_address();
         let conn = Arc::new(P2pLinkConn::new(conn, peer, remote));
-        let (pending, rejected) = {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let (pending, rejected, existing, installed) = {
             let mut st = self.state.lock().await;
             st.dialing.remove(&peer);
             if st.suppressed.contains(&peer) {
-                (VecDeque::new(), true)
+                (VecDeque::new(), true, None, false)
             } else {
                 let keep = st.keep.contains(&peer);
-                st.conns.insert(
-                    peer,
-                    ConnEntry {
-                        conn: Arc::clone(&conn),
-                        last_used: Instant::now(),
-                        persistent: persistent || keep,
-                        method: method.clone(),
-                    },
-                );
-                (st.pending.remove(&peer).unwrap_or_default(), false)
+                let existing_conn = st
+                    .conns
+                    .get(&peer)
+                    .filter(|entry| entry.conn.is_open())
+                    .map(|entry| Arc::clone(&entry.conn));
+                if let Some(existing_conn) = existing_conn {
+                    if let Some(entry) = st.conns.get_mut(&peer) {
+                        entry.persistent |= persistent || keep;
+                    }
+                    (
+                        st.pending.remove(&peer).unwrap_or_default(),
+                        false,
+                        Some(existing_conn),
+                        false,
+                    )
+                } else {
+                    st.conns.insert(
+                        peer,
+                        ConnEntry {
+                            conn: Arc::clone(&conn),
+                            last_used: Instant::now(),
+                            persistent: persistent || keep,
+                            method: method.clone(),
+                            generation,
+                        },
+                    );
+                    (
+                        st.pending.remove(&peer).unwrap_or_default(),
+                        false,
+                        None,
+                        true,
+                    )
+                }
             }
         };
         if rejected {
@@ -110,10 +138,21 @@ impl ConnectionRegistry {
             conn.close(0, "disconnected by user");
             return;
         }
-
+        if let Some(existing) = existing {
+            tracing::info!(peer = %peer.to_hex(), method, "duplicate peer connection ignored; keeping existing");
+            conn.close(0, "duplicate connection");
+            for packet in pending {
+                if let Err(err) = existing.send_datagram(packet) {
+                    tracing::warn!(peer = %peer.to_hex(), %err, "flush pending datagram failed");
+                    break;
+                }
+            }
+            return;
+        }
+        debug_assert!(installed);
         tracing::info!(peer = %peer.to_hex(), persistent, method, "peer connection installed");
-        self.spawn_datagram_reader(peer, Arc::clone(&conn));
-        self.spawn_path_events(peer, Arc::clone(&conn));
+        self.spawn_datagram_reader(peer, Arc::clone(&conn), generation);
+        self.spawn_path_events(peer, Arc::clone(&conn), generation);
 
         for packet in pending {
             if let Err(err) = conn.send_datagram(packet) {
@@ -123,7 +162,7 @@ impl ConnectionRegistry {
         }
     }
 
-    fn spawn_datagram_reader(self: &Arc<Self>, peer: PeerId, conn: Arc<P2pLinkConn>) {
+    fn spawn_datagram_reader(self: &Arc<Self>, peer: PeerId, conn: Arc<P2pLinkConn>, generation: u64) {
         let tx = self.inbound_tx.clone();
         let registry = Arc::clone(self);
         tokio::spawn(async move {
@@ -132,6 +171,17 @@ impl ConnectionRegistry {
             // MASQUE relay sessions on the same outer connection.
             let mut stream = conn.recv_datagrams();
             while let Some(data) = stream.next().await {
+                let current = registry
+                    .state
+                    .lock()
+                    .await
+                    .conns
+                    .get(&peer)
+                    .is_some_and(|entry| entry.generation == generation);
+                if !current {
+                    tracing::debug!(peer = %peer.to_hex(), generation, "stale datagram reader exited");
+                    return;
+                }
                 tracing::debug!(peer = %peer.to_hex(), bytes = data.len(), "inbound datagram received");
                 // One-byte zero frames are our link heartbeats. Any larger
                 // datagram is real room traffic and refreshes the reconnect window.
@@ -158,7 +208,7 @@ impl ConnectionRegistry {
         });
     }
 
-    fn spawn_path_events(self: &Arc<Self>, peer: PeerId, conn: Arc<P2pLinkConn>) {
+    fn spawn_path_events(self: &Arc<Self>, peer: PeerId, conn: Arc<P2pLinkConn>, generation: u64) {
         let mut migrations = conn.inner().subscribe_path_migrations();
         let mut drains = conn.inner().subscribe_virtual_route_drains();
         let registry = Arc::clone(self);
@@ -177,7 +227,9 @@ impl ConnectionRegistry {
                             );
                             if !info.via_relay && !info.rolled_back {
                                 let mut st = registry.state.lock().await;
-                                if let Some(entry) = st.conns.get_mut(&peer) {
+                                if let Some(entry) = st.conns.get_mut(&peer)
+                                    && entry.generation == generation
+                                {
                                     entry.method = "Direct(migrated)".to_owned();
                                 }
                             }

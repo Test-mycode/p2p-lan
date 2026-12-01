@@ -5,15 +5,17 @@
 #[cfg(any(windows, target_os = "linux"))]
 fn main() -> eframe::Result {
     let (log_tx, log_rx) = std::sync::mpsc::channel();
+    let log_file = logging::open_file(&log_path());
+    let writer_file = log_file.clone();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("p2p_lan=info,saorsa_gossip_transport=warn,saorsa_gossip_membership=warn,saorsa_gossip_pubsub=warn,ant_quic=warn")
+                tracing_subscriber::EnvFilter::new("p2p_lan=info,saorsa_gossip_transport=warn,saorsa_gossip_membership=warn,saorsa_gossip_pubsub=warn,ant_quic=warn,ant_quic::silent_drop=off")
             }),
         )
         .with_ansi(false)
         .with_target(false)
-        .with_writer(move || logging::LogWriter::new(log_tx.clone()))
+        .with_writer(move || logging::LogWriter::new(log_tx.clone(), writer_file.clone()))
         .init();
 
     if !ensure_single_instance() {
@@ -34,6 +36,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, log_rx)))),
     )
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn log_path() -> std::path::PathBuf {
+    app::config_path().with_file_name("gui.log")
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -139,26 +146,44 @@ fn icon_rgba() -> Vec<u8> {
 
 #[cfg(any(windows, target_os = "linux"))]
 mod logging {
-    use std::io::{self, Write};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Seek, SeekFrom, Write};
+    use std::path::Path;
     use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+
+    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
     pub struct LogWriter {
         tx: Sender<String>,
+        file: Option<Arc<Mutex<FileSink>>>,
         buf: Vec<u8>,
     }
 
+    pub struct FileSink {
+        file: File,
+        written: u64,
+    }
+
     impl LogWriter {
-        pub fn new(tx: Sender<String>) -> Self {
+        pub fn new(tx: Sender<String>, file: Option<Arc<Mutex<FileSink>>>) -> Self {
             Self {
                 tx,
+                file,
                 buf: Vec::new(),
             }
         }
 
         fn emit(&mut self, line: &[u8]) {
             let text = String::from_utf8_lossy(line).trim_end().to_owned();
-            if !text.is_empty() {
-                let _ = self.tx.send(text);
+            if text.is_empty() {
+                return;
+            }
+            let _ = self.tx.send(text.clone());
+            if let Some(file) = &self.file
+                && let Ok(mut sink) = file.lock()
+            {
+                let _ = sink.write_line(text.as_bytes());
             }
         }
     }
@@ -180,6 +205,38 @@ mod logging {
             }
             Ok(())
         }
+    }
+
+    impl FileSink {
+        fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+            if self.written >= MAX_FILE_BYTES {
+                self.file.set_len(0)?;
+                self.file.seek(SeekFrom::Start(0))?;
+                self.written = 0;
+            }
+            self.file.write_all(line)?;
+            self.file.write_all(b"\n")?;
+            self.written += line.len() as u64 + 1;
+            Ok(())
+        }
+    }
+
+    pub fn open_file(path: &Path) -> Option<Arc<Mutex<FileSink>>> {
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("create GUI log dir {}: {err}", parent.display());
+            return None;
+        }
+        let file = match OpenOptions::new().create(true).append(true).open(path) {
+            Ok(file) => file,
+            Err(err) => {
+                eprintln!("open GUI log {}: {err}", path.display());
+                return None;
+            }
+        };
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Some(Arc::new(Mutex::new(FileSink { file, written })))
     }
 }
 
@@ -1127,6 +1184,7 @@ mod app {
                 let mut disconnect_request: Option<String> = None;
                 let known_addrs = &self.known_addrs;
                 ui.label(format!("成员 ({})", status.members.len()));
+                egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui.scope(|ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     egui::Grid::new("members_table")
@@ -1155,10 +1213,14 @@ mod app {
                                     ("self", egui::Color32::GRAY)
                                 } else if m.kept && m.connected {
                                     ("保持中", egui::Color32::LIGHT_GREEN)
+                                } else if m.kept && m.relayed {
+                                    ("中继保持", egui::Color32::YELLOW)
                                 } else if m.kept {
                                     ("连接中", egui::Color32::YELLOW)
                                 } else if m.connected {
                                     ("临时连接", egui::Color32::LIGHT_BLUE)
+                                } else if m.relayed {
+                                    ("中继", egui::Color32::LIGHT_BLUE)
                                 } else {
                                     ("known", egui::Color32::GRAY)
                                 };
@@ -1191,7 +1253,11 @@ mod app {
                                 ui.monospace(&m.name).on_hover_text(&m.name);
                                 ui.monospace(m.ip.as_str());
                                 ui.colored_label(state_color, state);
-                                ui.monospace(m.method.as_deref().unwrap_or("-"));
+                                let path = m
+                                    .method
+                                    .as_deref()
+                                    .or_else(|| m.relayed.then_some("relay"));
+                                ui.monospace(path.unwrap_or("-"));
                                 if m.addrs.is_empty() {
                                     ui.monospace("-");
                                 } else {
@@ -1204,6 +1270,7 @@ mod app {
                                 ui.end_row();
                             }
                         });
+                });
                 });
                 if let Some(peer) = connect_request {
                     if let Some(core) = &self.core {
@@ -1260,7 +1327,7 @@ mod app {
         }
     }
 
-    fn config_path() -> PathBuf {
+pub(crate) fn config_path() -> PathBuf {
         let base = if cfg!(windows) {
             std::env::var_os("APPDATA")
                 .map(PathBuf::from)
