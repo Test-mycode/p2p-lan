@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-p2p-lan = { path = ".." }
+p2p-lan = { path = "../core" }
 eframe = "0.37"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing = "0.1"

@@ -9,12 +9,14 @@ use crate::relay::{DEFAULT_TTL, RelayPacket};
 use crate::room::RoomCtx;
 use crate::status::{MemberStatus, RoomStatus, StatusHandle};
 use crate::tree::TreeState;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 
+#[cfg(target_os = "android")]
+use crate::tun_android::AndroidTun as Tun;
 #[cfg(target_os = "linux")]
 use crate::tun_linux::LinuxTun as Tun;
 #[cfg(windows)]
@@ -29,9 +31,51 @@ pub(crate) struct RoomHandle {
     pub tun_tx: mpsc::Sender<Vec<u8>>,
     pub tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     pub primary: bool,
+    spec: RoomSpec,
+    assigned: Ipv4Addr,
+    plane: Arc<RoomDataPlane>,
+    tun: Arc<Mutex<Option<Arc<Tun>>>>,
 }
 
 impl RoomHandle {
+    pub async fn attach_tun(&self) -> Result<()> {
+        if self.spec.relay_only {
+            bail!("relay-only room cannot attach a TUN");
+        }
+        let mut slot = self.tun.lock().await;
+        if slot.is_some() {
+            bail!("TUN already attached for room {}", self.room);
+        }
+        let tun = match Tun::open(&self.spec.tun_name, self.assigned, self.spec.mtu) {
+            Ok(tun) => tun,
+            Err(err) => {
+                clear_pending_tun();
+                return Err(err);
+            }
+        };
+        netcfg::configure_route(&tun.name, self.ctx.net, self.ctx.net_len)?;
+        let mut tun_rx = tun.spawn_reader()?;
+        tracing::info!(
+            room = %self.room,
+            name = %tun.name,
+            ip = %self.assigned,
+            mtu = self.spec.mtu,
+            "TUN attached"
+        );
+        let tun = Arc::new(tun);
+        *slot = Some(Arc::clone(&tun));
+        drop(slot);
+        let plane = Arc::clone(&self.plane);
+        let task = tokio::spawn(async move {
+            while let Some(packet) = tun_rx.recv().await {
+                plane.send_packet(packet).await;
+            }
+            tracing::warn!(room = %plane.room, "TUN reader ended");
+        });
+        self.tasks.lock().await.push(task);
+        Ok(())
+    }
+
     pub async fn abort_tasks(&self) {
         for task in self.tasks.lock().await.drain(..) {
             task.abort();
@@ -55,6 +99,11 @@ pub(crate) fn ipv4_dst(packet: &[u8]) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::new(
         packet[16], packet[17], packet[18], packet[19],
     ))
+}
+
+fn clear_pending_tun() {
+    #[cfg(target_os = "android")]
+    crate::tun_android::clear_fd();
 }
 
 struct RoomDataPlane {
@@ -127,24 +176,32 @@ impl RoomDataPlane {
 
     async fn send_relay(&self, dst_peer: [u8; 32], packet: Vec<u8>) {
         let self_peer = self.registry.endpoint.peer_id().0;
-        let (parent, backups, target_root, tree_next) = {
+        let (parent, backups, target_root, tree_next, roots) = {
             let tree = self.tree.lock().await;
             let target_root = tree.root_for(dst_peer);
-            let tree_next = if tree.parent.is_none() && target_root == Some(self_peer) {
-                tree.route_next_hop(self_peer, dst_peer)
-            } else {
-                None
-            };
-            (tree.parent, tree.valid_backups(), target_root, tree_next)
+            let tree_next = tree.route_next_hop(self_peer, dst_peer);
+            (
+                tree.parent,
+                tree.valid_backups(),
+                target_root,
+                tree_next,
+                tree.roots(Instant::now()),
+            )
         };
-        let mut candidates = Vec::with_capacity(2 + backups.len());
-        if let Some(next) = tree_next
-            && next != self_peer
-        {
-            candidates.push(next);
+        let mut candidates = Vec::with_capacity(2 + roots.len() + backups.len());
+        for root in roots {
+            if root != self_peer && !candidates.contains(&root) {
+                candidates.push(root);
+            }
         }
         if let Some(parent) = parent {
             candidates.push(parent);
+        }
+        if let Some(next) = tree_next
+            && next != self_peer
+            && !candidates.contains(&next)
+        {
+            candidates.push(next);
         }
         for backup in backups {
             if !candidates.contains(&backup) {
@@ -178,16 +235,14 @@ impl RoomDataPlane {
                     *root != self_peer && Some(*root) != parent && candidates.contains(root)
                 })
             });
-        let mut next = preferred;
-        if next.is_none() {
-            for peer in &candidates {
-                if self.registry.is_connected(&ant_quic::PeerId(*peer)).await {
-                    next = Some(*peer);
-                    break;
-                }
+        let mut next = None;
+        for peer in &candidates {
+            if self.registry.is_connected(&ant_quic::PeerId(*peer)).await {
+                next = Some(*peer);
+                break;
             }
         }
-        let next = next.unwrap_or(candidates[0]);
+        let next = next.or(preferred).unwrap_or(candidates[0]);
         let next_id = ant_quic::PeerId(next);
         let addrs = {
             let roster = self.roster.lock().await;
@@ -227,6 +282,7 @@ pub(crate) async fn start(
 ) -> Result<RoomHandle> {
     let (tun_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     let tasks = Arc::new(Mutex::new(Vec::new()));
+    let tun_slot: Arc<Mutex<Option<Arc<Tun>>>> = Arc::new(Mutex::new(None));
     let plane = Arc::new(RoomDataPlane {
         room: spec.room.clone(),
         roster: Arc::clone(&roster),
@@ -235,51 +291,19 @@ pub(crate) async fn start(
         local_ip: assigned,
     });
 
-    if spec.relay_only {
+    {
+        let tun_slot = Arc::clone(&tun_slot);
         let task = tokio::spawn(async move {
-            while tun_out_rx.recv().await.is_some() {}
+            while let Some(packet) = tun_out_rx.recv().await {
+                let tun = tun_slot.lock().await.clone();
+                if let Some(tun) = tun
+                    && let Err(err) = tun.send(&packet).await
+                {
+                    tracing::warn!(%err, "TUN write failed");
+                }
+            }
         });
         tasks.lock().await.push(task);
-        tracing::info!(
-            room = %spec.room,
-            %assigned,
-            subnet = %spec.subnet,
-            "relay-only room ready (no TUN)"
-        );
-    } else {
-        let tun = Tun::open(&spec.tun_name, assigned, spec.mtu)?;
-        netcfg::configure_route(&tun.name, ctx.net, ctx.net_len)?;
-        let mut tun_rx = tun.spawn_reader()?;
-        tracing::info!(
-            room = %spec.room,
-            name = %tun.name,
-            %assigned,
-            mtu = spec.mtu,
-            subnet = %spec.subnet,
-            "TUN ready"
-        );
-        let tun = Arc::new(tun);
-        {
-            let tun = Arc::clone(&tun);
-            let task = tokio::spawn(async move {
-                while let Some(packet) = tun_out_rx.recv().await {
-                    if let Err(err) = tun.send(&packet).await {
-                        tracing::warn!(%err, "TUN write failed");
-                    }
-                }
-            });
-            tasks.lock().await.push(task);
-        }
-        {
-            let plane = Arc::clone(&plane);
-            let task = tokio::spawn(async move {
-                while let Some(packet) = tun_rx.recv().await {
-                    plane.send_packet(packet).await;
-                }
-                tracing::warn!(room = %plane.room, "TUN reader ended");
-            });
-            tasks.lock().await.push(task);
-        }
     }
 
     if let Some(mut commands) = commands {
@@ -315,6 +339,9 @@ pub(crate) async fn start(
         let registry = Arc::clone(&registry);
         let roster = Arc::clone(&roster);
         let room = spec.room.clone();
+        let tun_slot = Arc::clone(&tun_slot);
+        let tree_status = Arc::clone(&tree);
+        let self_peer = ctx.self_peer.0;
         let task = tokio::spawn(async move {
             let mut ticks = 0u64;
             loop {
@@ -322,16 +349,21 @@ pub(crate) async fn start(
                 let methods = registry.conn_methods().await;
                 let kept = registry.keep_peers().await;
                 let members = roster.lock().await.members();
+                let tree = tree_status.lock().await;
                 let member_status: Vec<MemberStatus> = members
                     .iter()
                     .map(|m| {
                         let peer = m.peer_id();
+                        let direct = methods.contains_key(&peer);
                         MemberStatus {
                             peer: peer.to_hex(),
                             name: m.name.clone(),
                             ip: m.ip.to_string(),
                             addrs: m.addrs.iter().map(|a| a.to_string()).collect(),
-                            connected: methods.contains_key(&peer),
+                            connected: direct,
+                            relayed: !direct
+                                && peer.0 != self_peer
+                                && tree.route_next_hop(self_peer, peer.0).is_some(),
                             kept: kept.contains(&peer),
                             method: methods.get(&peer).cloned(),
                         }
@@ -348,9 +380,11 @@ pub(crate) async fn start(
                             .map(|r| r.tree.clone())
                     })
                     .unwrap_or_default();
+                let tun_attached = tun_slot.lock().await.is_some();
                 let room_status = RoomStatus {
                     room: room.clone(),
                     assigned: Some(assigned),
+                    tun_attached,
                     connections,
                     members: member_status.clone(),
                     tree,
@@ -364,6 +398,7 @@ pub(crate) async fn start(
                     s.rooms.sort_by(|a, b| a.room.cmp(&b.room));
                     if primary {
                         s.assigned = Some(assigned);
+                        s.tun_attached = tun_attached;
                         s.connections = connections;
                         s.members = member_status;
                     }
@@ -377,7 +412,7 @@ pub(crate) async fn start(
         tasks.lock().await.push(task);
     }
 
-    Ok(RoomHandle {
+    let handle = RoomHandle {
         room: spec.room.clone(),
         ctx,
         roster,
@@ -385,5 +420,18 @@ pub(crate) async fn start(
         tun_tx,
         tasks,
         primary,
-    })
+        spec: spec.clone(),
+        assigned,
+        plane: Arc::clone(&plane),
+        tun: Arc::clone(&tun_slot),
+    };
+    if !spec.relay_only && !spec.defer_tun {
+        if let Err(err) = handle.attach_tun().await {
+            handle.abort_tasks().await;
+            return Err(err);
+        }
+    } else if spec.defer_tun {
+        tracing::info!(room = %spec.room, %assigned, "TUN deferred until explicit attach");
+    }
+    Ok(handle)
 }

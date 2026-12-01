@@ -68,8 +68,10 @@ cargo build --release --workspace
 Linux musl 单文件 CLI：
 
 ```bash
-cargo build --release --target x86_64-unknown-linux-musl -p p2p-lan
+cargo build --release --target x86_64-unknown-linux-musl -p p2p-lan-cli
 ```
+
+Android（自动 IPAM 两阶段启动，需要 Android SDK/NDK）：见 `crates/android/README.md`。
 
 ### 启动 CLI
 
@@ -182,12 +184,13 @@ MTU 默认 1100，是为了给 IPv4/IPv6 和树中继留余量。只有在确认
 ## 目录
 
 ```text
-src/           核心库和 CLI
-gui/           egui GUI
-tests/         集成测试
-docs/          设计、部署和排障文档
-assets/        内嵌的 Wintun DLL 等资源
-deploy/        systemd/服务示例（本地凭证文件不提交）
+crates/core/       核心库（TUN、房间、控制树、数据面）
+crates/cli/        CLI（二进制 p2p-lan）
+crates/desktop/    egui 桌面 GUI
+crates/android/    Android 自动 IPAM 客户端（两阶段 VpnService + egui）
+crates/core/assets 内嵌 Wintun DLL 等资源
+docs/              设计、部署和排障文档
+deploy/            systemd/服务示例（本地凭证文件不提交）
 ```
 
 核心模块：

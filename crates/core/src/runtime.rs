@@ -62,6 +62,13 @@ impl CoreHandle {
         let _ = self.rooms.send(RoomCommand::Remove(room.to_owned()));
     }
 
+    /// Attach the TUN data plane to a room that was started with
+    /// `RoomSpec::defer_tun`. Android calls this after VpnService returns the
+    /// assigned interface descriptor.
+    pub fn attach_tun(&self, room: &str) {
+        let _ = self.rooms.send(RoomCommand::AttachTun(room.to_owned()));
+    }
+
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
@@ -248,6 +255,7 @@ pub async fn run_core(
     }
     {
         let manager = Arc::clone(&manager);
+        let status = Arc::clone(&status);
         tokio::spawn(async move {
             let mut room_commands = room_commands;
             while let Some(command) = room_commands.recv().await {
@@ -269,6 +277,18 @@ pub async fn run_core(
                             tracing::info!(%room, "runtime room removed");
                         } else {
                             tracing::warn!(%room, "runtime room remove ignored: not found or primary");
+                        }
+                    }
+                    RoomCommand::AttachTun(room) => {
+                        match manager.attach_tun(&room).await {
+                            Ok(()) => {
+                                clear_error(&status);
+                                tracing::info!(%room, "runtime TUN attached");
+                            }
+                            Err(err) => {
+                                set_error(&status, format!("附加 TUN 失败: {err:#}"));
+                                tracing::warn!(%room, %err, "runtime TUN attach failed");
+                            }
                         }
                     }
                 }

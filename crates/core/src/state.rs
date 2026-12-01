@@ -4,6 +4,9 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 fn base_dir() -> PathBuf {
+    if let Some(dir) = crate::paths::data_dir() {
+        return dir.to_path_buf();
+    }
     if cfg!(windows) {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)

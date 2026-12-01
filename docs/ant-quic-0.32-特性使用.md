@@ -7,12 +7,12 @@
 
 | 特性 | 状态 | 位置 |
 |---|---|---|
-| `P2pLinkConn` / `LinkConn` | 已使用 | `src/registry.rs` 的 `ConnEntry` |
+| `P2pLinkConn` / `LinkConn` | 已使用 | `crates/core/src/registry.rs` 的 `ConnEntry` |
 | `DatagramMuxV1`（RFC 9297 Context ID 1） | 已使用 | `LinkConn::send_datagram` / `recv_datagrams` |
 | `InConnectionMigrationV1` | 默认开启，自动使用 | ant-quic 0.32+ 默认 |
 | `PathMigrated` / `VirtualRouteDrained` 事件 | 已订阅并记录日志 | `registry.rs::spawn_path_events` |
-| `GossipRuntime::start()` 单接收循环 | 已使用 | `src/runtime.rs` |
-| `BulkHandler` | 已使用 | `src/node_auth.rs` |
+| `GossipRuntime::start()` 单接收循环 | 已使用 | `crates/core/src/runtime.rs` |
+| `BulkHandler` | 已使用 | `crates/core/src/node_auth.rs` |
 | authenticated PubSub dispatch | 已使用 | saorsa runtime 0.7.4 |
 | `MembershipEvent` API | 库已提供，当前未消费 | 需要状态 UI 时再接 |
 | `CAP_PRIORITY_HINT_V1` | 库内部协商，应用无额外开关 | pubsub 内部 |

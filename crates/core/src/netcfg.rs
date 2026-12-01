@@ -30,6 +30,13 @@ fn netsh(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// VpnService installs the room route while building the interface.
+#[cfg(target_os = "android")]
+pub fn configure_route(_iface: &str, net: Ipv4Addr, len: u8) -> Result<()> {
+    tracing::debug!(%net, len, "Android VpnService owns the room route");
+    Ok(())
+}
+
 /// Add `net/len` as an on-link route through `iface`.
 #[cfg(windows)]
 pub fn configure_route(iface: &str, net: Ipv4Addr, len: u8) -> Result<()> {

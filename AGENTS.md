@@ -34,7 +34,7 @@
 
 - **数据面不使用新增的 QUIC 应用流**。原始 IPv4 包走现有 QUIC datagram；TCP 的重传、排序、窗口由端到端 TCP 自己负责。
 - 控制面沿用 saorsa-gossip 的 PubSub / membership / 现有控制流，不要为了数据面功能去改 gossip 的流协议。
-- 每个 peer 只有一个共享 datagram reader（`src/registry.rs`）；不要在房间层重复启动 reader。
+- 每个 peer 只有一个共享 datagram reader（`crates/core/src/registry.rs`）；不要在房间层重复启动 reader。
 - 房间数据面按目标虚拟 IP 查 roster；跨树回退走 `relay.rs` 的 `RelayPacket`。
 - 房间控制消息必须用 room key 做 MAC/AEAD；新增广播字段必须进入 MAC，不能只靠序列化结构。
 - 房间密码和节点密码是两套东西：房间密码保护房间状态，节点密码只做 transport 准入。
@@ -44,22 +44,23 @@
 ## 3. 仓库结构
 
 ```text
-src/                 核心库 + CLI
-  room_manager.rs    多房间生命周期、入站分发、relay
-  room_dataplane.rs  TUN 读写、目标 peer、relay 回退
-  room_pubsub.rs     房间加入、roster、heartbeat、控制树消息
-  registry.rs        每 peer 唯一 datagram reader、懒连接
-  protocol.rs        房间 key、AEAD、roster、IPAM、MAC
-  node_auth.rs       节点密码准入
-  tree.rs            控制树、parent/backup/failover
-  netcfg.rs          Windows/Linux 路由安装
-  tun_win.rs         Wintun 后端（内嵌 DLL）
-  tun_linux.rs       Linux TUN 后端
-gui/                 egui GUI
-vendor/              本地 patched 的 saorsa-gossip 包
-tests/               集成测试
+crates/core/        核心库
+  src/room_manager.rs    多房间生命周期、入站分发、relay
+  src/room_dataplane.rs  TUN 读写、目标 peer、relay 回退
+  src/room_pubsub.rs     房间加入、roster、heartbeat、控制树消息
+  src/registry.rs        每 peer 唯一 datagram reader、懒连接
+  src/protocol.rs        房间 key、AEAD、roster、IPAM、MAC
+  src/node_auth.rs       节点密码准入
+  src/tree.rs            控制树、parent/backup/failover
+  src/netcfg.rs          Windows/Linux/Android 路由安装
+  src/tun_win.rs         Wintun 后端（内嵌 DLL）
+  src/tun_linux.rs       Linux TUN 后端
+  src/tun_android.rs     Android VpnService TUN fd 后端
+  assets/                内嵌 Wintun DLL 等静态资源
+crates/cli/          CLI（二进制 p2p-lan）
+crates/desktop/      egui 桌面 GUI
+crates/android/      Android 自动 IPAM 客户端（两阶段 VpnService + egui）
 docs/                设计、排障、部署文档
-assets/              内嵌 Wintun DLL 等静态资源
 deploy/              systemd 示例；本地 env/exe 不提交
 ```
 
@@ -109,7 +110,7 @@ cargo test --workspace
 musl CLI：
 
 ```bash
-cargo build --release --target x86_64-unknown-linux-musl -p p2p-lan
+cargo build --release --target x86_64-unknown-linux-musl -p p2p-lan-cli
 ```
 
 - TUN 需要 `/dev/net/tun`、root 或 `CAP_NET_ADMIN`。
@@ -128,7 +129,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p p2p-lan
 
 - 没有密钥/密码/token/个人 IP 出现在新增 diff 中；
 - `.ai/`、`docs/real_test.md`、`docs/转正与生产部署.md`、`deploy/*.env` 未被 `git add -f` 强行加入；
-- `target/`、`gui/target/`、`deploy/*.exe` 未被提交；
+- `target/`、`crates/desktop/target/`、`deploy/*.exe` 未被提交；
 - `README.md`、`AGENTS.md` 与实际行为一致；
 - 变更记录已写，回滚方式明确；
 - 用户没有要求 push 就不要 push。

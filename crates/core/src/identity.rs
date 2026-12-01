@@ -36,6 +36,9 @@ pub(crate) fn load_or_generate() -> Result<MlDsaKeyPair> {
 }
 
 fn identity_path() -> PathBuf {
+    if let Some(dir) = crate::paths::data_dir() {
+        return dir.join("p2p-lan").join("identity.bin");
+    }
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)

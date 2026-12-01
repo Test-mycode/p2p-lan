@@ -1,5 +1,12 @@
 /target
-/gui/target
+/crates/desktop/target
+/crates/core/target
+/crates/cli/target
+/crates/android/target
+/crates/android/android/.gradle
+/crates/android/android/local.properties
+/crates/android/android/app/build
+/crates/android/android/app/src/main/jniLibs
 
 # 本地变更记录（可能含测试环境信息）
 /.ai/

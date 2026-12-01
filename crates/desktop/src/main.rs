@@ -364,6 +364,7 @@ mod app {
             max_tree_children: room.max_tree_children,
             observer_parents: room.observer_parents,
             relay_only: room.relay_only,
+            defer_tun: false,
         })
     }
 
@@ -646,6 +647,7 @@ mod app {
                     max_tree_children: default_tree_children(),
                     observer_parents: default_observers(),
                     relay_only: self.relay_only,
+                    defer_tun: false,
                 });
                 for (index, room) in self.extra_rooms.iter().enumerate() {
                     let ip = if room.ip.trim().is_empty() {
@@ -676,6 +678,7 @@ mod app {
                         max_tree_children: room.max_tree_children,
                         observer_parents: room.observer_parents,
                         relay_only: room.relay_only,
+                        defer_tun: false,
                     });
                 }
                 out

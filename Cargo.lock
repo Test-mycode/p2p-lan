@@ -1595,6 +1595,7 @@ dependencies = [
  "egui-winit",
  "egui_glow",
  "egui_system_font_provider",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",
@@ -3941,7 +3942,6 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
- "clap",
  "futures-util",
  "rand 0.10.4",
  "regex",
@@ -3951,8 +3951,34 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "tun-rs",
+]
+
+[[package]]
+name = "p2p-lan-android"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "jni 0.21.1",
+ "p2p-lan",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "winit",
+]
+
+[[package]]
+name = "p2p-lan-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "p2p-lan",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

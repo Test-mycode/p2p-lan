@@ -594,6 +594,7 @@ impl RoomPubSub {
             status.rooms.push(crate::status::RoomStatus {
                 room: self.room_name.clone(),
                 assigned: None,
+                tun_attached: false,
                 connections: 0,
                 members: Vec::new(),
                 tree,

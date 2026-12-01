@@ -35,6 +35,7 @@ pub struct MemberStatus {
     pub ip: String,
     pub addrs: Vec<String>,
     pub connected: bool,
+    pub relayed: bool,
     pub kept: bool,
     pub method: Option<String>,
 }
@@ -60,6 +61,7 @@ pub struct TreeStatus {
 pub struct RoomStatus {
     pub room: String,
     pub assigned: Option<Ipv4Addr>,
+    pub tun_attached: bool,
     pub connections: usize,
     pub members: Vec<MemberStatus>,
     pub tree: TreeStatus,
@@ -71,6 +73,7 @@ pub struct Status {
     pub assigned: Option<Ipv4Addr>,
     pub connections: usize,
     pub members: Vec<MemberStatus>,
+    pub tun_attached: bool,
     pub last_error: Option<String>,
     pub listen_addr: Option<String>,
     pub advertise_addr: Option<String>,

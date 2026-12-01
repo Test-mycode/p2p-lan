@@ -31,6 +31,10 @@ pub struct RoomSpec {
     /// Join the room as a relay/hole-punch node without creating a TUN.
     #[serde(default)]
     pub relay_only: bool,
+    /// Join and allocate an IP now, but leave TUN attachment to a later
+    /// explicit command. Android uses this for automatic IPAM.
+    #[serde(default)]
+    pub defer_tun: bool,
 }
 
 fn default_max_tree_children() -> u32 {
@@ -114,6 +118,7 @@ impl CoreConfig {
                 max_tree_children: default_max_tree_children(),
                 observer_parents: default_observer_parents(),
                 relay_only: self.relay_only,
+                defer_tun: false,
             }]
         } else {
             self.rooms.clone()
@@ -146,6 +151,11 @@ impl CoreConfig {
             ensure!(
                 (1..=64).contains(&spec.max_tree_children),
                 "tree child 上限必须在 1..=64 之间"
+            );
+            ensure!(
+                !(spec.relay_only && spec.defer_tun),
+                "relay_only 房间不能同时 defer_tun: {}",
+                spec.room
             );
             ensure!(
                 spec.observer_parents <= 8,
@@ -264,6 +274,7 @@ mod tests {
             max_tree_children: 8,
             observer_parents: 1,
             relay_only: false,
+            defer_tun: false,
         }
     }
 
@@ -293,6 +304,29 @@ mod tests {
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].room, "a");
         assert_eq!(specs[1].room, "b");
+    }
+
+    #[test]
+    fn deferred_tun_room_is_valid() {
+        let mut config = CoreConfig::default();
+        config.room = "deferred".to_owned();
+        config.password = "Passw0rd!x".to_owned();
+        let mut room = spec("deferred", "10.70.0.0/24", "ANDROID");
+        room.defer_tun = true;
+        config.rooms = vec![room];
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn relay_only_cannot_defer_tun() {
+        let mut config = CoreConfig::default();
+        config.room = "relay".to_owned();
+        config.password = "Passw0rd!x".to_owned();
+        let mut room = spec("relay", "10.71.0.0/24", "RELAY");
+        room.relay_only = true;
+        room.defer_tun = true;
+        config.rooms = vec![room];
+        assert!(config.validate().is_err());
     }
 
     #[test]

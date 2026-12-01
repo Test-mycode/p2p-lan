@@ -172,6 +172,18 @@ impl RoomManager {
         Ok(())
     }
 
+    pub async fn attach_tun(&self, name: &str) -> Result<()> {
+        let room = {
+            let rooms = self.rooms.lock().await;
+            rooms
+                .iter()
+                .find(|room| room.room == name)
+                .cloned()
+                .with_context(|| format!("room {name} not found"))?
+        };
+        room.attach_tun().await
+    }
+
     pub async fn remove_room(&self, name: &str) -> bool {
         let handle = {
             let mut rooms = self.rooms.lock().await;
@@ -275,6 +287,30 @@ impl RoomManager {
                 } else {
                     tracing::debug!(room = %room.room, "relay delivered to TUN");
                 }
+                return;
+            }
+            let target_id = ant_quic::PeerId(relay.dst_peer);
+            if self.registry.is_connected(&target_id).await {
+                let addrs = room
+                    .roster
+                    .lock()
+                    .await
+                    .get(&target_id)
+                    .map(|m| m.addrs.clone())
+                    .unwrap_or_default();
+                let forwarded = RelayPacket {
+                    ttl: relay.ttl - 1,
+                    ..relay
+                };
+                tracing::debug!(
+                    room = %room.room,
+                    target = %target_id.to_hex(),
+                    ttl = forwarded.ttl,
+                    "relay direct to target"
+                );
+                self.registry
+                    .send_or_dial(target_id, &addrs, None, forwarded.encode())
+                    .await;
                 return;
             }
             let next = {
