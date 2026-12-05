@@ -13,7 +13,7 @@ p2p-lan = { path = "../core" }
 anyhow = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
-eframe = { version = "0.37", default-features = false, features = ["android-native-activity", "default_fonts", "glow", "system_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["android-native-activity", "default_fonts", "glow", "system_fonts"] }
 jni = "0.21"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
