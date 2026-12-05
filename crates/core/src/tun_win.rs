@@ -33,14 +33,6 @@ impl WintunTun {
             dev.set_mtu(mtu).context("lower TUN MTU after creation")?;
         }
         let actual = dev.name().context("read TUN interface name")?;
-        let iface = actual.clone();
-        // Opt-in only: the replay itself is valid, but on this Windows build it
-        // invalidates WFP connection state (inbound replies are dropped). Keep the
-        // tested no-replay path as the default until that is root-caused.
-        if std::env::var_os("P2P_WIN_REAPPLY").is_some() {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            crate::netcfg::reapply_address(&iface, ip);
-        }
         Ok(Self {
             name: actual,
             dev: Arc::new(dev),
