@@ -178,8 +178,8 @@ impl AndroidAppUi {
         {
             bail!("本机虚拟 IP {} 不在子网 {}/{} 内", ip, net, prefix);
         }
-        let peers = resolve_endpoints(&[self.known.clone()])?;
-        let relay_nodes = resolve_endpoints(&[self.relay_nodes.clone()])?;
+        let peers = resolve_endpoints(&split_endpoints(&self.known))?;
+        let relay_nodes = resolve_endpoints(&split_endpoints(&self.relay_nodes))?;
         let node_password = {
             let value = self.node_password.trim();
             (!value.is_empty()).then(|| value.to_owned())
@@ -270,6 +270,15 @@ impl AndroidAppUi {
     }
 
     fn poll(&mut self) {
+        if self.core.as_ref().is_some_and(|core| !core.is_running()) {
+            let final_error = self
+                .core
+                .as_ref()
+                .and_then(|core| core.status.read().ok().and_then(|status| status.last_error.clone()));
+            self.stop();
+            self.error = final_error.or_else(|| Some("核心已退出".to_owned()));
+            return;
+        }
         let Some(core) = &self.core else {
             return;
         };
@@ -361,7 +370,7 @@ impl AndroidAppUi {
                 let Some(core) = &self.core else {
                     return;
                 };
-                match attach_tun(core, &room, fd) {
+                match attach_tun(core, &room, &self.password, fd) {
                     Ok(()) => {
                         self.attach_sent = true;
                         self.notice = "已安装 TUN fd，等待核心附加…".to_owned();
@@ -593,11 +602,7 @@ impl AndroidAppUi {
                         ui.monospace(&member.name).on_hover_text(&member.name);
                         ui.monospace(&member.ip);
                         ui.colored_label(color, state);
-                        let path = member
-                            .method
-                            .as_deref()
-                            .or_else(|| member.relayed.then_some("relay"));
-                        ui.monospace(path.unwrap_or("-"));
+                        ui.monospace(member_path(member));
                         ui.monospace(short_peer(&member.peer))
                             .on_hover_text(&member.peer);
                         if member.addrs.is_empty() {
@@ -638,6 +643,27 @@ impl AndroidAppUi {
 
 fn short_peer(peer: &str) -> &str {
     if peer.len() > 16 { &peer[..16] } else { peer }
+}
+
+fn member_path(member: &MemberStatus) -> &'static str {
+    if let Some(method) = member.method.as_deref() {
+        let lower = method.to_ascii_lowercase();
+        if lower.contains("relay") {
+            "中继"
+        } else if method.eq_ignore_ascii_case("inbound") {
+            "入站"
+        } else if method.starts_with("Direct") {
+            "直连"
+        } else if lower.contains("holepunch") {
+            "打洞"
+        } else {
+            "其他"
+        }
+    } else if member.relayed {
+        "中继"
+    } else {
+        "-"
+    }
 }
 
 fn member_state(member: &MemberStatus, is_self: bool) -> (&'static str, egui::Color32) {
@@ -765,6 +791,15 @@ impl Drop for AndroidAppUi {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn split_endpoints(input: &str) -> Vec<String> {
+    input
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn prefix_mask(prefix: u8) -> u32 {

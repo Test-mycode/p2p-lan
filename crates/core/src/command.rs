@@ -6,8 +6,8 @@ use ant_quic::PeerId;
 #[derive(Clone, Debug)]
 pub enum RoomCommand {
     Add(RoomSpec),
-    Remove(String),
-    AttachTun(String),
+    Remove([u8; 32]),
+    AttachTun([u8; 32]),
 }
 
 #[derive(Clone, Debug)]

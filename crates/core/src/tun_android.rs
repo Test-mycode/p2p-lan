@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use std::net::Ipv4Addr;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
+use bytes::Bytes;
 use tokio::sync::mpsc;
 
 /// One TUN descriptor is installed by the Android shell before `spawn_core`.
@@ -20,6 +21,7 @@ pub fn install_fd(fd: i32) -> Result<()> {
     }
     let mut slot = PENDING_FD.lock().expect("android tun fd lock poisoned");
     if slot.is_some() {
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
         bail!("an Android TUN fd is already pending");
     }
     *slot = Some(fd);
@@ -64,15 +66,15 @@ impl AndroidTun {
         })
     }
 
-    pub fn spawn_reader(&self) -> Result<mpsc::Receiver<Vec<u8>>> {
+    pub fn spawn_reader(&self) -> Result<(mpsc::Receiver<Bytes>, tokio::task::JoinHandle<()>)> {
         let (tx, rx) = mpsc::channel(1024);
         let dev = Arc::clone(&self.dev);
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             let mut buf = vec![0u8; 65_536];
             loop {
                 match dev.recv(&mut buf).await {
                     Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).await.is_err() {
+                        if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
                             return;
                         }
                     }
@@ -83,7 +85,7 @@ impl AndroidTun {
                 }
             }
         });
-        Ok(rx)
+        Ok((rx, reader))
     }
 
     pub async fn send(&self, packet: &[u8]) -> Result<()> {

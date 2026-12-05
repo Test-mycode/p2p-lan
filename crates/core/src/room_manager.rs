@@ -2,11 +2,11 @@
 
 use crate::addrs::LocalAddrs;
 use crate::command::CoreCommand;
-use crate::config::{RoomSpec, parse_cidr};
+use crate::config::{RoomSpec, parse_cidr, validate_room_spec};
 use crate::node_auth::NodeAuth;
 use crate::protocol::{Member, Roster, ip_in_subnet, now_millis, room_id, room_key};
 use crate::registry::{ConnectionRegistry, InboundDatagram};
-use crate::relay::RelayPacket;
+use crate::relay_pool::RelayDirectory;
 use crate::room::RoomCtx;
 use crate::room_dataplane::{RoomHandle, ipv4_dst, ipv4_src};
 use crate::room_pubsub::RoomPubSub;
@@ -18,7 +18,7 @@ use saorsa_gossip::runtime::GossipRuntime;
 use saorsa_gossip::types::TopicId;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 
 pub struct RoomManager {
     gossip: Arc<GossipRuntime>,
@@ -30,8 +30,12 @@ pub struct RoomManager {
     gossip_secs: u64,
     has_known_peers: bool,
     known_peers: Vec<SocketAddr>,
-    rooms: Mutex<Vec<RoomHandle>>,
+    shutdown: watch::Receiver<bool>,
+    rooms: Mutex<Vec<Arc<RoomHandle>>>,
     inbound_rx: Mutex<Option<mpsc::Receiver<InboundDatagram>>>,
+    relay_dir: Arc<Mutex<RelayDirectory>>,
+    local_relay: Option<SocketAddr>,
+    relay_candidates: Vec<SocketAddr>,
 }
 
 impl RoomManager {
@@ -42,11 +46,15 @@ impl RoomManager {
         local_addrs: Arc<RwLock<LocalAddrs>>,
         registry: Arc<ConnectionRegistry>,
         inbound_rx: mpsc::Receiver<InboundDatagram>,
+        relay_dir: Arc<Mutex<RelayDirectory>>,
+        local_relay: Option<SocketAddr>,
+        relay_candidates: Vec<SocketAddr>,
         status: StatusHandle,
         node_name: String,
         gossip_secs: u64,
         has_known_peers: bool,
         known_peers: Vec<SocketAddr>,
+        shutdown: watch::Receiver<bool>,
     ) -> Arc<Self> {
         Arc::new(Self {
             gossip,
@@ -58,13 +66,13 @@ impl RoomManager {
             gossip_secs,
             has_known_peers,
             known_peers,
+            shutdown,
             rooms: Mutex::new(Vec::new()),
             inbound_rx: Mutex::new(Some(inbound_rx)),
+            relay_dir,
+            local_relay,
+            relay_candidates,
         })
-    }
-
-    pub async fn has_room(&self, name: &str) -> bool {
-        self.rooms.lock().await.iter().any(|room| room.room == name)
     }
 
     pub async fn add_room(
@@ -73,9 +81,35 @@ impl RoomManager {
         commands: Option<mpsc::UnboundedReceiver<CoreCommand>>,
         primary: bool,
     ) -> Result<()> {
+        validate_room_spec(spec)?;
         let room = room_id(&spec.room, &spec.password);
-        let key = room_key(&spec.room, &spec.password)?;
         let (net, net_len) = parse_cidr(&spec.subnet)?;
+        {
+            let rooms = self.rooms.lock().await;
+            anyhow::ensure!(
+                !rooms.iter().any(|existing| existing.ctx.room == room),
+                "room already exists: {}",
+                spec.room
+            );
+            for existing in rooms.iter() {
+                let (existing_net, existing_len) = parse_cidr(&existing.spec.subnet)?;
+                anyhow::ensure!(
+                    (existing_net, existing_len) != (net, net_len),
+                    "房间 subnet 重复: {}/{}/{}",
+                    spec.room,
+                    net,
+                    net_len
+                );
+                if !spec.relay_only && !existing.spec.relay_only {
+                    anyhow::ensure!(
+                        existing.spec.tun_name != spec.tun_name,
+                        "房间 TUN 名称重复: {}",
+                        spec.tun_name
+                    );
+                }
+            }
+        }
+        let key = room_key(&spec.room, &spec.password)?;
         let self_peer = ant_quic::PeerId(self.gossip.peer_id().to_bytes());
         let ctx = RoomCtx {
             room,
@@ -111,6 +145,10 @@ impl RoomManager {
             self.gossip_secs,
             spec.observer_parents.clamp(0, 8) as usize,
             self.known_peers.clone(),
+            Arc::clone(&self.relay_dir),
+            self.local_relay,
+            self.relay_candidates.clone(),
+            self.shutdown.clone(),
         ));
         let mut rx = control.subscribe().await;
         let addrs = self
@@ -120,74 +158,90 @@ impl RoomManager {
             .unwrap_or_default();
         let preferred = crate::state::load_last_ip(&ctx.room, &self_peer.0);
 
-        let (assigned, members) = if self.has_known_peers {
+        let joined = if self.has_known_peers {
             control
                 .join(&mut rx, spec.ip, preferred, &self.node_name, &addrs)
                 .await
-                .with_context(|| format!("join room {}", spec.room))?
         } else {
-            (
-                crate::room::choose_bootstrap_ip(spec.ip, preferred, ctx)
-                    .with_context(|| format!("bootstrap IP for {}", spec.room))?,
-                Vec::new(),
-            )
+            crate::room::choose_bootstrap_ip(spec.ip, preferred, ctx)
+                .map(|ip| (ip, Vec::new()))
+        };
+        let (assigned, members) = match joined {
+            Ok(value) => value,
+            Err(err) => {
+                self.gossip.groups_by_topic.write().await.remove(&topic);
+                return Err(err).with_context(|| format!("join room {}", spec.room));
+            }
         };
         crate::state::save_last_ip(&ctx.room, &self_peer.0, assigned);
 
         {
             let mut r = roster.lock().await;
-            r.merge(&members);
-            if r.get(&self_peer).is_none() {
-                r.insert_local(Member {
-                    peer: self_peer.0,
-                    ip: assigned,
-                    name: self.node_name.clone(),
-                    addrs,
-                    epoch: now_millis(),
-                });
-            }
+            r.merge_except(&members, self_peer.0);
+            // The local assignment is authoritative: a stale remote roster
+            // entry must not leave this node with an IP its TUN does not own.
+            r.insert_local(Member {
+                peer: self_peer.0,
+                ip: assigned,
+                name: self.node_name.clone(),
+                addrs,
+                epoch: now_millis(),
+            });
         }
-        for member in roster.lock().await.members() {
+        let members = {
+            let roster = roster.lock().await;
+            roster.members()
+        };
+        for member in members {
             self.registry
                 .note_addrs(member.peer_id(), &member.addrs)
                 .await;
         }
 
-        let handle = crate::room_dataplane::start(
+        let handle = match crate::room_dataplane::start(
             spec,
             ctx,
             Arc::clone(&self.registry),
             Arc::clone(&roster),
             Arc::clone(&tree),
+            Arc::clone(&self.relay_dir),
+            Arc::clone(&control),
             assigned,
             Arc::clone(&self.status),
             primary,
             commands,
         )
-        .await?;
+        .await
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                self.gossip.groups_by_topic.write().await.remove(&topic);
+                return Err(err);
+            }
+        };
         let control_task = control.spawn(rx);
         handle.tasks.lock().await.push(control_task);
-        self.rooms.lock().await.push(handle);
+        self.rooms.lock().await.push(Arc::new(handle));
         tracing::info!(room = %spec.room, %assigned, "room started");
         Ok(())
     }
 
-    pub async fn attach_tun(&self, name: &str) -> Result<()> {
+    pub async fn attach_tun(&self, room_id: [u8; 32]) -> Result<()> {
         let room = {
             let rooms = self.rooms.lock().await;
             rooms
                 .iter()
-                .find(|room| room.room == name)
+                .find(|room| room.ctx.room == room_id)
                 .cloned()
-                .with_context(|| format!("room {name} not found"))?
+                .with_context(|| format!("room {} not found", crate::protocol::room_hex(&room_id)))?
         };
         room.attach_tun().await
     }
 
-    pub async fn remove_room(&self, name: &str) -> bool {
+    pub async fn remove_room(&self, room_id: [u8; 32]) -> bool {
         let handle = {
             let mut rooms = self.rooms.lock().await;
-            let Some(index) = rooms.iter().position(|room| room.room == name) else {
+            let Some(index) = rooms.iter().position(|room| room.ctx.room == room_id) else {
                 return false;
             };
             if rooms[index].primary {
@@ -195,9 +249,22 @@ impl RoomManager {
             }
             rooms.remove(index)
         };
+        let room_id = handle.ctx.room;
+        let route = parse_cidr(&handle.spec.subnet).ok();
+        let route_iface = handle.spec.tun_name.clone();
+        let route_enabled = !handle.spec.relay_only;
+        handle.control.leave().await;
         handle.abort_tasks().await;
+        if route_enabled
+            && let Some((net, len)) = route
+        {
+            if let Err(err) = crate::netcfg::remove_route(&route_iface, net, len) {
+                tracing::debug!(room = %crate::protocol::room_hex(&room_id), %err, "room route removal skipped");
+            }
+        }
+        self.gossip.groups_by_topic.write().await.remove(&TopicId::new(room_id));
         if let Ok(mut status) = self.status.write() {
-            status.rooms.retain(|room| room.room != name);
+            status.rooms.retain(|room| room.room_id != crate::protocol::room_hex(&room_id));
         }
         true
     }
@@ -215,138 +282,43 @@ impl RoomManager {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(InboundDatagram { peer, packet }) = rx.recv().await {
-                if let Some(relay) = RelayPacket::decode(&packet) {
-                    manager.handle_relay(peer, relay).await;
-                    continue;
-                }
                 let Some(dst) = ipv4_dst(&packet) else {
                     continue;
                 };
                 let Some(src) = ipv4_src(&packet) else {
                     continue;
                 };
-                let rooms = manager.rooms.lock().await.clone();
-                let mut delivered = false;
-                for room in rooms {
-                    if !ip_in_subnet(dst, room.ctx.net, room.ctx.net_len) {
-                        continue;
+                let target = {
+                    let rooms = manager.rooms.lock().await;
+                    let mut target = None;
+                    for room in rooms.iter() {
+                        if !ip_in_subnet(dst, room.ctx.net, room.ctx.net_len) {
+                            continue;
+                        }
+                        let Some(member_ip) = room.roster.lock().await.ip_for(&peer) else {
+                            tracing::debug!(%dst, %src, room = %room.room, "drop: peer not in room");
+                            continue;
+                        };
+                        if member_ip != src {
+                            tracing::warn!(%dst, %src, expected = %member_ip, room = %room.room, "drop: source IP mismatch");
+                            continue;
+                        }
+                        target = Some(Arc::clone(room));
+                        break;
                     }
-                    let member = room.roster.lock().await.get(&peer).cloned();
-                    let Some(member) = member else {
-                        tracing::debug!(%dst, %src, room = %room.room, "drop: peer not in room");
-                        continue;
-                    };
-                    if member.ip != src {
-                        tracing::warn!(%dst, %src, expected = %member.ip, room = %room.room, "drop: source IP mismatch");
-                        continue;
-                    }
-                    if room.tun_tx.send(packet.clone()).await.is_err() {
-                        tracing::warn!(room = %room.room, "room TUN closed");
-                    } else {
-                        tracing::debug!(%dst, %src, room = %room.room, "delivered to room TUN");
-                    }
-                    delivered = true;
-                    break;
-                }
-                if !delivered {
+                    target
+                };
+                let Some(room) = target else {
                     tracing::debug!(%dst, %src, "drop: no room for destination");
+                    continue;
+                };
+                if room.tun_tx.send(packet).await.is_err() {
+                    tracing::warn!(room = %room.room, "room TUN closed");
+                } else {
+                    tracing::debug!(%dst, %src, room = %room.room, "delivered to room TUN");
                 }
             }
         });
     }
 
-    async fn handle_relay(&self, from: ant_quic::PeerId, relay: RelayPacket) {
-        if relay.ttl == 0 {
-            tracing::debug!(%from, "relay ttl exhausted");
-            return;
-        }
-        let Some(src_ip) = ipv4_src(&relay.payload) else {
-            return;
-        };
-        let rooms = self.rooms.lock().await.clone();
-        for room in rooms {
-            let (origin, immediate, target) = {
-                let roster = room.roster.lock().await;
-                (
-                    roster.get(&ant_quic::PeerId(relay.src_peer)).cloned(),
-                    roster.get(&from).cloned(),
-                    roster.get(&ant_quic::PeerId(relay.dst_peer)).cloned(),
-                )
-            };
-            let (Some(origin), Some(_immediate), Some(_target)) = (origin, immediate, target)
-            else {
-                continue;
-            };
-            if origin.ip != src_ip {
-                tracing::warn!(%from, %src_ip, expected = %origin.ip, "relay origin IP mismatch");
-                return;
-            }
-            if relay.dst_peer == room.ctx.self_peer.0 {
-                if room.tun_tx.send(relay.payload.clone()).await.is_err() {
-                    tracing::warn!(room = %room.room, "relay target TUN closed");
-                } else {
-                    tracing::debug!(room = %room.room, "relay delivered to TUN");
-                }
-                return;
-            }
-            let target_id = ant_quic::PeerId(relay.dst_peer);
-            if self.registry.is_connected(&target_id).await {
-                let addrs = room
-                    .roster
-                    .lock()
-                    .await
-                    .get(&target_id)
-                    .map(|m| m.addrs.clone())
-                    .unwrap_or_default();
-                let forwarded = RelayPacket {
-                    ttl: relay.ttl - 1,
-                    ..relay
-                };
-                tracing::debug!(
-                    room = %room.room,
-                    target = %target_id.to_hex(),
-                    ttl = forwarded.ttl,
-                    "relay direct to target"
-                );
-                self.registry
-                    .send_or_dial(target_id, &addrs, None, forwarded.encode())
-                    .await;
-                return;
-            }
-            let next = {
-                let tree = room.tree.lock().await;
-                let Some(next) = tree.route_next_hop(room.ctx.self_peer.0, relay.dst_peer) else {
-                    tracing::debug!(
-                        room = %room.room,
-                        target = ?relay.dst_peer,
-                        "relay has no next hop"
-                    );
-                    return;
-                };
-                next
-            };
-            if next == from.0 {
-                tracing::warn!(%from, "relay loop detected");
-                return;
-            }
-            let next_id = ant_quic::PeerId(next);
-            let addrs = room
-                .roster
-                .lock()
-                .await
-                .get(&next_id)
-                .map(|m| m.addrs.clone())
-                .unwrap_or_default();
-            let forwarded = RelayPacket {
-                ttl: relay.ttl - 1,
-                ..relay
-            };
-            tracing::debug!(room = %room.room, next = %next_id.to_hex(), ttl = forwarded.ttl, "forwarding relay");
-            self.registry
-                .send_or_dial(next_id, &addrs, None, forwarded.encode())
-                .await;
-            return;
-        }
-        tracing::debug!(%from, target = ?relay.dst_peer, "relay target not in any room");
-    }
 }

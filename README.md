@@ -14,7 +14,7 @@
 - **TUN 三层网络**：每个房间一个 TUN，房间内可直接 `ping` / TCP / UDP。
 - **已知节点 bootstrap**：`--peer host:port` 可重复，支持域名和 IP。
 - **局域网发现**：未填写 known peer 且监听 `0.0.0.0` 时使用 mDNS 发现同房间节点。
-- **NAT 穿透与中继**：ant-quic HolePunch、直连、控制树 relay 回退。
+- **NAT 穿透与中继**：ant-quic Direct、HolePunch、MASQUE Relay 回退。
 - **多房间**：运行时加入/移除额外房间，CLI 与 GUI 都支持。
 - **节点准入**：可选的 `--node-password`，在房间 PubSub/roster 之前完成节点认证。
 - **Windows 单文件**：Windows 版内嵌官方 Wintun DLL，首次运行时释放，无需额外安装。
@@ -176,10 +176,10 @@ GUI 中填写房间、密码、known peer、子网、TUN 名称和自动/固定 
 1. 通过 known peer 建立 ant-quic 连接；没有 known peer 时可在局域网用 mDNS 发现。
 2. NodeAuth 完成后，加入房间的 PubSub topic，交换加密的 JoinReq/JoinResp/roster/heartbeat。
 3. 每个成员获得房间虚拟 IP；TUN 安装该房间 subnet 的路由。
-4. 数据面按目标虚拟 IP 查 roster，优先直连；不可用时通过控制树 relay。
+4. 数据面按目标虚拟 IP 查 roster；无连接时由 ant-quic 走 Direct/HolePunch/MASQUE Relay。
 5. 连接按需建立，空闲后回收；手动 keep 的节点保持长连接。
 
-MTU 默认 1100，是为了给 IPv4/IPv6 和树中继留余量。只有在确认路径 MTU 后才建议调大。
+MTU 默认 1100，是为了给 IPv4/IPv6 和 MASQUE 外层留余量。只有在确认路径 MTU 后才建议调大。
 
 ## 目录
 

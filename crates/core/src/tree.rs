@@ -375,14 +375,17 @@ impl TreeState {
         roots
     }
 
+    /// Stable relay/hole-punch coordinator for this room. Every node picks the
+    /// same lowest root id when their tree views have converged, so A -> C and
+    /// C -> A use one meeting point instead of independently selected hops.
+    pub fn relay_coordinator(&self, now: Instant) -> Option<[u8; 32]> {
+        self.roots(now).into_iter().next().or(self.root)
+    }
+
     pub fn known_adverts(&self) -> Vec<[u8; 32]> {
         let mut peers: Vec<_> = self.adverts.keys().copied().collect();
         peers.sort_unstable();
         peers
-    }
-
-    pub fn root_for(&self, peer: [u8; 32]) -> Option<[u8; 32]> {
-        self.adverts.get(&peer).map(|advert| advert.root)
     }
 
     pub fn offer_for(&self, peer: [u8; 32]) -> Option<([u8; 32], u64)> {
@@ -485,6 +488,11 @@ impl TreeState {
     pub fn expire_children(&mut self, now: Instant) {
         self.children
             .retain(|_, seen| now.duration_since(*seen) <= TREE_LEASE);
+    }
+
+    pub fn prune_adverts(&mut self, now: Instant) {
+        self.adverts
+            .retain(|_, advert| now.duration_since(advert.seen) <= ADVERT_TTL);
     }
 
     pub fn remove_child(&mut self, child: [u8; 32]) {
@@ -729,6 +737,17 @@ mod tests {
         assert!(tree.observe_advert(child, root_a, 1, 1, vec![root_a, child], 0, 8, now));
         let roots = tree.roots(now);
         assert_eq!(roots, vec![root_a, root_b]);
+    }
+
+    #[test]
+    fn relay_coordinator_is_the_same_lowest_root_on_every_view() {
+        let now = Instant::now();
+        let root_a = [1u8; 32];
+        let root_b = [2u8; 32];
+        let mut tree = TreeState::new(8);
+        assert!(tree.observe_advert(root_b, root_b, 1, 0, vec![root_b], 0, 8, now));
+        assert!(tree.observe_advert(root_a, root_a, 1, 0, vec![root_a], 0, 8, now));
+        assert_eq!(tree.relay_coordinator(now), Some(root_a));
     }
 
     #[test]

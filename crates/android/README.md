@@ -11,7 +11,8 @@
 
 ## 关键文件
 
-- `src/ui.rs`：Android egui 界面与两阶段状态机。
+- `src/ui.rs`：Android egui 三 Tab（信息输入/在线列表/日志）与两阶段状态机。
+- `src/lib.rs`：应用内 tracing 日志环形缓冲。
 - `src/lib.rs`：`start()` 启动控制面；`attach_tun()` 安装 fd 并附加 TUN。
 - `src/platform.rs`：JNI 桥接；从 App ClassLoader 加载 Kotlin 类。
 - `android/app/src/main/java/com/p2plan/P2pVpnService.kt`：建立 VPN 并 detach fd。
@@ -46,7 +47,9 @@ gradle assembleDebug
 
 - 本机已用 Android SDK/NDK 构建 debug APK，并在 Xiaomi M098FE 上验证自动 IPAM、VpnService fd 和 TUN 附加。
 - 公网 `p2p-test` 已验证 Android ↔ srvS2、fedora；srv107 relay 已打通，但仍有约 20% 丢包和 200–500ms 延迟。
-- 节点名默认取 Android 设备名；房间、密码、已知节点、IP、子网、MTU 保存在应用私有 `files/p2p-lan/android-ui.json`。
+- 节点名默认取 Android 设备名；房间、密码、节点密码、已知节点、advertise、relay 节点、IP、子网、MTU、心跳保存在应用私有 `files/p2p-lan/android-ui.json`。
+- 界面分为“信息输入”“在线列表”“日志”三个 Tab；在线列表显示状态/路径/Peer/地址，日志保留最近 1000 行。
+- 公网节点启用节点准入时，必须在“节点密码”填写与 root 一致的密码，否则房间消息会被拒绝。
 - 单房间、单 TUN；多房间需要多个 VpnService/TUN 或 Android 侧多接口方案。
 - 已知节点建议填写，例如 `192.168.1.10:9000`，或可解析的 `host:port`。
 - 房间密码仍需满足策略：8–64 位、大小写、数字、特殊字符。

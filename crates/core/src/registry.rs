@@ -4,6 +4,7 @@
 //! belongs to; it forwards inbound datagrams to the room dispatcher.
 
 use crate::addrs::order_candidates;
+use crate::relay_pool::RelayPool;
 use ant_quic::high_level::Connection;
 use ant_quic::{LinkConn, P2pEndpoint, P2pLinkConn, PeerId, StrategyConfig};
 use bytes::Bytes;
@@ -18,7 +19,7 @@ use tokio::sync::{Mutex, mpsc};
 #[derive(Debug)]
 pub struct InboundDatagram {
     pub peer: PeerId,
-    pub packet: Vec<u8>,
+    pub packet: Bytes,
 }
 
 pub struct ConnEntry {
@@ -41,6 +42,8 @@ struct RegistryState {
     upgrading: HashSet<PeerId>,
     addrs: HashMap<PeerId, Vec<SocketAddr>>,
     coordinators: HashMap<PeerId, SocketAddr>,
+    relays: HashMap<PeerId, Vec<SocketAddr>>,
+    probe_addrs: HashSet<SocketAddr>,
     active: HashMap<PeerId, Instant>,
 }
 
@@ -49,12 +52,13 @@ pub struct ConnectionRegistry {
     state: Mutex<RegistryState>,
     inbound_tx: mpsc::Sender<InboundDatagram>,
     max_conns: usize,
+    relay_pool: RelayPool,
     pending_limit: usize,
     keepalive: Duration,
     next_generation: AtomicU64,
 }
 
-const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A peer with recent application data is kept alive for `12 * keepalive`
 /// (default 60s). If the link drops inside the window it is redialed; after
@@ -65,6 +69,7 @@ impl ConnectionRegistry {
         endpoint: Arc<P2pEndpoint>,
         max_conns: usize,
         keepalive: Duration,
+        relay_addrs: Vec<SocketAddr>,
     ) -> (Arc<Self>, mpsc::Receiver<InboundDatagram>) {
         let (inbound_tx, inbound_rx) = mpsc::channel(4096);
         (
@@ -73,6 +78,7 @@ impl ConnectionRegistry {
                 state: Mutex::new(RegistryState::default()),
                 inbound_tx,
                 max_conns,
+                relay_pool: RelayPool::new(relay_addrs),
                 pending_limit: 8,
                 keepalive,
                 next_generation: AtomicU64::new(1),
@@ -98,12 +104,13 @@ impl ConnectionRegistry {
                 (VecDeque::new(), true, None, false)
             } else {
                 let keep = st.keep.contains(&peer);
+                let replacing = st.upgrading.contains(&peer);
                 let existing_conn = st
                     .conns
                     .get(&peer)
                     .filter(|entry| entry.conn.is_open())
                     .map(|entry| Arc::clone(&entry.conn));
-                if let Some(existing_conn) = existing_conn {
+                if let Some(existing_conn) = existing_conn.filter(|_| !replacing) {
                     if let Some(entry) = st.conns.get_mut(&peer) {
                         entry.persistent |= persistent || keep;
                     }
@@ -114,6 +121,14 @@ impl ConnectionRegistry {
                         false,
                     )
                 } else {
+                    // A direct upgrade holds `upgrading` and intentionally
+                    // replaces the old relay/hole-punch entry. The caller
+                    // closes the old connection after the new reader is
+                    // installed. Normal duplicate dials still keep the
+                    // existing connection.
+                    st.conns.remove(&peer);
+                    // A replacement link has a new path; do not reuse the old
+                    // link's RTT until the first probe on this connection.
                     st.conns.insert(
                         peer,
                         ConnEntry {
@@ -153,6 +168,8 @@ impl ConnectionRegistry {
         tracing::info!(peer = %peer.to_hex(), persistent, method, "peer connection installed");
         self.spawn_datagram_reader(peer, Arc::clone(&conn), generation);
         self.spawn_path_events(peer, Arc::clone(&conn), generation);
+        // Populate the relay cost immediately instead of waiting for the
+        // periodic probe tick.
 
         for packet in pending {
             if let Err(err) = conn.send_datagram(packet) {
@@ -170,7 +187,22 @@ impl ConnectionRegistry {
             // strips RFC 9297 Context ID 1, so app datagrams coexist with
             // MASQUE relay sessions on the same outer connection.
             let mut stream = conn.recv_datagrams();
-            while let Some(data) = stream.next().await {
+            let closed = conn.inner().closed();
+            tokio::pin!(closed);
+            loop {
+                let data = tokio::select! {
+                    _ = &mut closed => {
+                        tracing::debug!(peer = %peer.to_hex(), generation, "connection closed; datagram reader exited");
+                        return;
+                    }
+                    data = stream.next() => match data {
+                        Some(data) => data,
+                        None => {
+                            tracing::info!(peer = %peer.to_hex(), "datagram stream ended");
+                            return;
+                        }
+                    },
+                };
                 let current = registry
                     .state
                     .lock()
@@ -196,7 +228,7 @@ impl ConnectionRegistry {
                 if tx
                     .send(InboundDatagram {
                         peer,
-                        packet: data.to_vec(),
+                        packet: data,
                     })
                     .await
                     .is_err()
@@ -204,7 +236,6 @@ impl ConnectionRegistry {
                     return;
                 }
             }
-            tracing::info!(peer = %peer.to_hex(), "datagram stream ended");
         });
     }
 
@@ -213,8 +244,14 @@ impl ConnectionRegistry {
         let mut drains = conn.inner().subscribe_virtual_route_drains();
         let registry = Arc::clone(self);
         tokio::spawn(async move {
+            let closed = conn.inner().closed();
+            tokio::pin!(closed);
             loop {
                 tokio::select! {
+                    _ = &mut closed => {
+                        tracing::debug!(peer = %peer.to_hex(), generation, "connection closed; path events exited");
+                        return;
+                    },
                     event = migrations.recv() => match event {
                         Ok(info) => {
                             tracing::info!(
@@ -251,13 +288,36 @@ impl ConnectionRegistry {
         });
     }
 
+    /// Fast path: send on an existing connection without touching relay
+    /// candidates. Returns the packet when no open connection exists.
+    pub async fn try_send_connected(
+        &self,
+        peer: PeerId,
+        packet: Bytes,
+    ) -> Result<(), Bytes> {
+        let mut st = self.state.lock().await;
+        st.active.insert(peer, Instant::now());
+        if st.conns.get(&peer).is_some_and(|e| !e.conn.is_open()) {
+            st.conns.remove(&peer);
+        }
+        if let Some(entry) = st.conns.get_mut(&peer) {
+            entry.last_used = Instant::now();
+            if entry.conn.send_datagram(packet).is_ok() {
+                return Ok(());
+            }
+            return Ok(());
+        }
+        Err(packet)
+    }
+
     /// Send a packet, queueing it and dialing the peer when necessary.
     pub async fn send_or_dial(
         self: &Arc<Self>,
         peer: PeerId,
         addrs: &[SocketAddr],
         coordinator: Option<SocketAddr>,
-        packet: Vec<u8>,
+        relays: &[SocketAddr],
+        packet: Bytes,
     ) -> bool {
         let start_dial = {
             let mut st = self.state.lock().await;
@@ -271,12 +331,21 @@ impl ConnectionRegistry {
             if let Some(coordinator) = coordinator {
                 st.coordinators.insert(peer, coordinator);
             }
+            if !relays.is_empty() {
+                st.relays.insert(peer, relays.to_vec());
+                for addr in relays.iter() {
+                    if st.probe_addrs.len() >= 128 {
+                        break;
+                    }
+                    st.probe_addrs.insert(*addr);
+                }
+            }
             if st.conns.get(&peer).is_some_and(|e| !e.conn.is_open()) {
                 st.conns.remove(&peer);
             }
             if let Some(entry) = st.conns.get_mut(&peer) {
                 entry.last_used = Instant::now();
-                match entry.conn.send_datagram(Bytes::from(packet)) {
+                match entry.conn.send_datagram(packet) {
                     Ok(()) => tracing::debug!(peer = %peer.to_hex(), "outbound datagram sent"),
                     Err(err) => {
                         tracing::warn!(peer = %peer.to_hex(), %err, "send_datagram failed");
@@ -288,7 +357,7 @@ impl ConnectionRegistry {
                 if q.len() >= self.pending_limit {
                     q.pop_front();
                 }
-                q.push_back(Bytes::from(packet));
+                q.push_back(packet);
                 st.dialing.insert(peer)
             }
         };
@@ -309,129 +378,25 @@ impl ConnectionRegistry {
         self.state.lock().await.addrs.insert(peer, addrs.to_vec());
     }
 
-    /// Ensure a connection exists within a short budget. Used by the M5 data
-    /// path before falling back to the tree relay.
-    pub async fn ensure_connected(
-        self: &Arc<Self>,
+    fn strategy_for(
+        &self,
         peer: PeerId,
-        addrs: &[SocketAddr],
         coordinator: Option<SocketAddr>,
-        budget: Duration,
-    ) -> bool {
-        {
-            let mut st = self.state.lock().await;
-            if st.suppressed.contains(&peer) {
-                return false;
-            }
-            st.active.insert(peer, Instant::now());
-            if !addrs.is_empty() {
-                st.addrs.insert(peer, addrs.to_vec());
-            }
-        }
-        if self.is_connected(&peer).await {
-            return true;
-        }
-        let started = {
-            let mut st = self.state.lock().await;
-            if !addrs.is_empty() {
-                st.addrs.insert(peer, addrs.to_vec());
-            }
-            if let Some(coordinator) = coordinator {
-                st.coordinators.insert(peer, coordinator);
-            }
-            if st.dialing.contains(&peer) {
-                false
-            } else {
-                st.dialing.insert(peer);
-                true
-            }
-        };
-        if started {
-            let me = Arc::clone(self);
-            let _ = tokio::time::timeout(budget, me.dial_peer(peer)).await;
-        }
-        let deadline = tokio::time::Instant::now() + budget;
-        loop {
-            if self.is_connected(&peer).await {
-                return true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Mark a peer as recently active without pinning it. The keepalive loop
-    /// will retry the connection for the data-idle window.
-    pub(crate) async fn mark_active(&self, peer: PeerId) {
-        self.state.lock().await.active.insert(peer, Instant::now());
-    }
-
-    /// Start a direct connection attempt in the background. The first data
-    /// packet can take the relay path while this runs.
-    pub(crate) async fn start_connect(
-        self: &Arc<Self>,
-        peer: PeerId,
-        addrs: &[SocketAddr],
-        coordinator: Option<SocketAddr>,
-    ) {
-        let started = {
-            let mut st = self.state.lock().await;
-            if st.suppressed.contains(&peer) {
-                false
-            } else {
-                if st
-                    .conns
-                    .get(&peer)
-                    .is_some_and(|entry| !entry.conn.is_open())
-                {
-                    st.conns.remove(&peer);
-                }
-                if st.conns.contains_key(&peer) || st.dialing.contains(&peer) {
-                    false
-                } else {
-                    if !addrs.is_empty() {
-                        st.addrs.insert(peer, addrs.to_vec());
-                    }
-                    if let Some(coordinator) = coordinator {
-                        st.coordinators.insert(peer, coordinator);
-                    }
-                    st.dialing.insert(peer);
-                    true
-                }
-            }
-        };
-        if started {
-            let me = Arc::clone(self);
-            tokio::spawn(async move { me.dial_peer(peer).await });
-        }
-    }
-
-    async fn attempt_direct(
-        endpoint: Arc<P2pEndpoint>,
-        peer: PeerId,
-        addr: SocketAddr,
-    ) -> (SocketAddr, Result<String, String>) {
-        let (ipv4, ipv6) = if addr.is_ipv4() {
-            (Some(addr), None)
+        relays: &[SocketAddr],
+    ) -> StrategyConfig {
+        let mut strategy = StrategyConfig::default();
+        let candidates = if relays.is_empty() {
+            self.relay_pool.addresses()
         } else {
-            (None, Some(addr))
+            relays.to_vec()
         };
-        let attempted = tokio::time::timeout(
-            DIAL_ATTEMPT_TIMEOUT,
-            endpoint.connect_with_fallback(ipv4, ipv6, None, Some(peer)),
-        )
-        .await;
-        let outcome = match attempted {
-            Ok(Ok((peer_conn, _))) => Ok(format!("{:?}", peer_conn.traversal_method)),
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => Err("timeout".to_owned()),
-        };
-        (addr, outcome)
+        strategy.relay_addrs = self
+            .relay_pool
+            .order_candidates(candidates, self.endpoint.peer_id().0, peer.0);
+        strategy.coordinator = coordinator;
+        strategy
     }
 
-    #[allow(deprecated)]
     async fn dial_peer(self: Arc<Self>, peer: PeerId) {
         let candidates = {
             let st = self.state.lock().await;
@@ -441,101 +406,76 @@ impl ConnectionRegistry {
             self.dial_failed(peer, "no advertised addresses").await;
             return;
         }
-        let coordinator = self.state.lock().await.coordinators.get(&peer).copied();
-        if let Some(coordinator) = coordinator {
-            let coordinated = tokio::time::timeout(
-                DIAL_ATTEMPT_TIMEOUT,
-                self.endpoint.connect_to_peer(peer, Some(coordinator)),
+        let (coordinator, relays) = {
+            let st = self.state.lock().await;
+            (
+                st.coordinators.get(&peer).copied(),
+                st.relays.get(&peer).cloned().unwrap_or_default(),
             )
-            .await;
-            match coordinated {
-                Ok(Ok(peer_conn)) => {
-                    let method = format!("{:?}", peer_conn.traversal_method);
-                    let relay = is_relay_method(&method);
-                    let keep = self.state.lock().await.keep.contains(&peer);
-                    self.evict_for_capacity(peer, relay).await;
-                    if let Ok(Some(conn)) = self.endpoint.get_quic_connection(&peer) {
-                        tracing::info!(
-                            peer = %peer.to_hex(),
-                            %coordinator,
-                            method,
-                            "tree-coordinated connection succeeded"
-                        );
-                        self.add_connection(peer, conn, keep, method).await;
-                        return;
-                    }
-                }
-                Ok(Err(err)) => {
-                    tracing::info!(
-                        peer = %peer.to_hex(),
-                        %coordinator,
-                        %err,
-                        "tree-coordinated attempt failed; falling back"
-                    );
-                }
-                Err(_) => {
-                    tracing::info!(
-                        peer = %peer.to_hex(),
-                        %coordinator,
-                        "tree-coordinated attempt timed out; falling back"
-                    );
-                }
-            }
-        }
-
-        let mut last_error = None;
-        let ordered = order_candidates(&candidates);
-        let mut attempts = tokio::task::JoinSet::new();
-        for addr in ordered.iter().take(3) {
-            let endpoint = Arc::clone(&self.endpoint);
-            let addr = *addr;
-            attempts.spawn(async move { Self::attempt_direct(endpoint, peer, addr).await });
-        }
-        while let Some(joined) = attempts.join_next().await {
-            let (addr, outcome) = match joined {
-                Ok(result) => result,
-                Err(err) => {
-                    last_error = Some(format!("dial task failed: {err}"));
-                    continue;
-                }
-            };
-            match outcome {
-                Ok(method) => {
-                    if self.state.lock().await.suppressed.contains(&peer) {
-                        let _ = self.endpoint.disconnect(&peer).await;
-                        self.state.lock().await.dialing.remove(&peer);
-                        attempts.abort_all();
-                        tracing::info!(peer = %peer.to_hex(), "dial cancelled by user disconnect");
-                        return;
-                    }
-                    let relay = is_relay_method(&method);
-                    let keep = self.state.lock().await.keep.contains(&peer);
-                    self.evict_for_capacity(peer, relay).await;
-                    match self.endpoint.get_quic_connection(&peer) {
-                        Ok(Some(conn)) => {
-                            tracing::info!(peer = %peer.to_hex(), addr = %addr, method, "parallel lazy dial succeeded");
-                            attempts.abort_all();
-                            self.add_connection(peer, conn, keep, method).await;
-                            return;
-                        }
-                        Ok(None) => {
-                            last_error = Some(format!("{addr}: connected but no QUIC handle"));
-                        }
-                        Err(err) => last_error = Some(format!("{addr}: {err}")),
-                    }
-                }
-                Err(err) => {
-                    tracing::debug!(peer = %peer.to_hex(), %addr, %err, "parallel lazy dial candidate failed");
-                    last_error = Some(format!("{addr}: {err}"));
-                }
-            }
-        }
-        attempts.abort_all();
-        self.dial_failed(
-            peer,
-            &last_error.unwrap_or_else(|| "no dialable address".to_owned()),
+        };
+        let strategy = self.strategy_for(peer, coordinator, &relays);
+        tracing::debug!(
+            peer = %peer.to_hex(),
+            relay_count = self.relay_pool.len(),
+            coordinator = ?coordinator,
+            "dialing with fallback strategy"
+        );
+        let attempted = tokio::time::timeout(
+            CONNECT_ATTEMPT_TIMEOUT,
+            self.endpoint.connect_with_fallback_candidates(
+                candidates.clone(),
+                Some(strategy),
+                Some(peer),
+            ),
         )
         .await;
+        let (method, addr) = match attempted {
+            Ok(Ok((_peer_conn, method))) => {
+                let method = format!("{:?}", method);
+                let addr = self
+                    .endpoint
+                    .get_quic_connection(&peer)
+                    .ok()
+                    .flatten()
+                    .map(|conn| conn.remote_address())
+                    .unwrap_or_else(|| candidates[0]);
+                (method, addr)
+            }
+            Ok(Err(err)) => {
+                self.dial_failed(peer, &err.to_string()).await;
+                return;
+            }
+            Err(_) => {
+                self.dial_failed(peer, "fallback connect timed out").await;
+                return;
+            }
+        };
+        if self.state.lock().await.suppressed.contains(&peer) {
+            let _ = self.endpoint.disconnect(&peer).await;
+            self.state.lock().await.dialing.remove(&peer);
+            tracing::info!(peer = %peer.to_hex(), "dial cancelled by user disconnect");
+            return;
+        }
+        let relay = is_relay_method(&method);
+        let keep = self.state.lock().await.keep.contains(&peer);
+        self.evict_for_capacity(peer, relay).await;
+        match self.endpoint.get_quic_connection(&peer) {
+            Ok(Some(conn)) => {
+                tracing::info!(
+                    peer = %peer.to_hex(),
+                    addr = %addr,
+                    method,
+                            "fallback dial succeeded"
+                );
+                self.add_connection(peer, conn, keep, method).await;
+            }
+            Ok(None) => {
+                self.dial_failed(peer, "connected but no QUIC handle").await;
+            }
+            Err(err) => {
+                self.dial_failed(peer, &err.to_string()).await;
+            }
+        }
     }
 
     async fn dial_failed(&self, peer: PeerId, reason: &str) {
@@ -580,7 +520,8 @@ impl ConnectionRegistry {
         if let Some(victim) = victim {
             tracing::info!(peer = %victim.to_hex(), "max connections exceeded; closing oldest idle link");
             let _ = self.endpoint.disconnect(&victim).await;
-            self.state.lock().await.conns.remove(&victim);
+            let mut st = self.state.lock().await;
+            st.conns.remove(&victim);
         } else if over_limit {
             tracing::warn!(
                 max_conn = self.max_conns,
@@ -793,6 +734,71 @@ impl ConnectionRegistry {
             .filter(|(_, e)| e.conn.is_open())
             .map(|(p, e)| (*p, e.method.clone()))
             .collect()
+    }
+
+    pub fn spawn_relay_probes(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let mut relays = me.relay_pool.addresses();
+                relays.extend(me.state.lock().await.probe_addrs.iter().copied());
+                relays.sort();
+                relays.dedup();
+                for addr in relays {
+                    let existing = {
+                        let st = me.state.lock().await;
+                        st.conns
+                            .iter()
+                            .find(|(_, entry)| {
+                                entry.conn.is_open() && entry.conn.remote_addr() == addr
+                            })
+                            .map(|(peer, _)| *peer)
+                    };
+                    let (ok, rtt, loss) = if let Some(peer) = existing {
+                        match me.endpoint.connection_metrics(&peer).await {
+                            Some(metrics) => (true, metrics.rtt, metrics.packet_loss),
+                            None => (false, None, 0.0),
+                        }
+                    } else {
+                        let probe = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            me.endpoint.connect_addr(addr),
+                        )
+                        .await;
+                        match probe {
+                            Ok(Ok(peer_conn)) => {
+                                let peer = peer_conn.peer_id;
+                                let metrics = me.endpoint.connection_metrics(&peer).await;
+                                let _ = me.endpoint.disconnect(&peer).await;
+                                match metrics {
+                                    Some(metrics) => (true, metrics.rtt, metrics.packet_loss),
+                                    None => (true, None, 0.0),
+                                }
+                            }
+                            _ => (false, None, 0.0),
+                        }
+                    };
+                    me.relay_pool.record_probe(addr, rtt, loss, ok);
+                    tracing::debug!(
+                        %addr,
+                        ok,
+                        rtt_ms = rtt.map(|v| v.as_millis() as u64),
+                        loss,
+                        "relay probe"
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+    }
+
+    pub fn relay_order_for(&self, target: [u8; 32], relays: &[SocketAddr]) -> Vec<SocketAddr> {
+        self.relay_pool
+            .order_candidates(relays.to_vec(), self.endpoint.peer_id().0, target)
+    }
+
+    pub fn configured_relays(&self) -> Vec<SocketAddr> {
+        self.relay_pool.addresses()
     }
 
     pub async fn is_connected(&self, peer: &PeerId) -> bool {

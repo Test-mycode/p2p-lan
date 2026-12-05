@@ -5,11 +5,12 @@ mod command;
 mod config;
 mod identity;
 mod netcfg;
+mod netinfo;
 mod node_auth;
 mod paths;
 mod protocol;
 mod registry;
-mod relay;
+mod relay_pool;
 mod room;
 mod room_dataplane;
 mod room_manager;
@@ -25,12 +26,17 @@ mod tun_linux;
 #[cfg(windows)]
 mod tun_win;
 
+pub use protocol::{room_hex, room_id};
 pub use config::{
     CoreConfig, DEFAULT_MTU, RoomSpec, default_node_name, resolve_endpoints, validate_password,
 };
 pub use runtime::{CoreHandle, run_core, spawn_core};
 pub use paths::set_data_dir;
 pub use status::{MemberStatus, Phase, RoomStatus, Status, StatusHandle, TreeStatus};
+
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Install the VpnService TUN fd before starting the Android core.
 #[cfg(target_os = "android")]

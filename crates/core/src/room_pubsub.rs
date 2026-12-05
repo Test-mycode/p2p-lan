@@ -9,8 +9,9 @@ use crate::node_auth::NodeAuth;
 use crate::protocol::{
     ControlMsg, MEMBER_TTL, Member, Roster, TOMBSTONE_TTL, auto_candidate, decode_sealed,
     encode_sealed, heartbeat_mac, is_reserved, join_req_mac, join_resp_mac, now_millis, roster_mac,
-    tombstone_mac, validate_ip,
+    relay_advert_mac, relay_candidates_mac, tombstone_mac, validate_ip,
 };
+use crate::relay_pool::RelayDirectory;
 use crate::registry::ConnectionRegistry;
 use crate::room::RoomCtx;
 use crate::status::{Phase, StatusHandle, TreeStatus, clear_error, set_error, set_phase};
@@ -24,7 +25,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 
 const PARENT_PROBE_AFTER: Duration = Duration::from_secs(4);
 const PARENT_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -44,6 +45,10 @@ pub(crate) struct RoomPubSub {
     gossip_secs: u64,
     observer_parents: usize,
     known_peers: Vec<SocketAddr>,
+    relay_dir: Arc<Mutex<RelayDirectory>>,
+    local_relay: Option<SocketAddr>,
+    relay_candidates: Vec<SocketAddr>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl RoomPubSub {
@@ -61,6 +66,10 @@ impl RoomPubSub {
         gossip_secs: u64,
         observer_parents: usize,
         known_peers: Vec<SocketAddr>,
+        relay_dir: Arc<Mutex<RelayDirectory>>,
+        local_relay: Option<SocketAddr>,
+        relay_candidates: Vec<SocketAddr>,
+        shutdown: watch::Receiver<bool>,
     ) -> Self {
         Self {
             runtime,
@@ -77,7 +86,34 @@ impl RoomPubSub {
             gossip_secs,
             observer_parents,
             known_peers,
+            relay_dir,
+            local_relay,
+            relay_candidates,
+            shutdown,
         }
+    }
+
+    pub(crate) async fn leave(&self) {
+        let peer = self.ctx.self_peer.0;
+        let epoch = now_millis();
+        let mac = crate::protocol::tombstone_mac(&self.ctx.key, &self.ctx.room, &peer, epoch);
+        let _ = self
+            .publish_control(&ControlMsg::Tombstone {
+                room: self.ctx.room,
+                peer,
+                removed_epoch: epoch,
+                mac,
+            })
+            .await;
+        let parent = self.tree.lock().await.parent.unwrap_or(peer);
+        let _ = self
+            .publish_control(&ControlMsg::TreeLeave {
+                room: self.ctx.room,
+                peer,
+                parent,
+                mac: [0u8; 32],
+            })
+            .await;
     }
 
     pub(crate) async fn subscribe(&self) -> mpsc::UnboundedReceiver<(GossipPeerId, Bytes)> {
@@ -126,6 +162,9 @@ impl RoomPubSub {
     /// it into the PubSub topic state.
     async fn wait_for_seed(&self) -> Result<()> {
         for _ in 0..300 {
+            if *self.shutdown.borrow() {
+                bail!("shutdown requested while waiting for room seed");
+            }
             self.refresh_topic_peers().await;
             if !self.admitted_active_peers().await.is_empty() {
                 return Ok(());
@@ -149,6 +188,8 @@ impl RoomPubSub {
         addrs: &[SocketAddr],
     ) -> Result<(Ipv4Addr, Vec<Member>)> {
         let mut attempt = 0u32;
+        let mut shutdown = self.shutdown.clone();
+        let join_deadline = Instant::now() + Duration::from_secs(30);
         let mut preferred = preferred.filter(|ip| {
             validate_ip(*ip, self.ctx.net, self.ctx.net_len).is_ok()
                 && !is_reserved(*ip, self.ctx.net, self.ctx.net_len)
@@ -158,6 +199,9 @@ impl RoomPubSub {
         dedupe_addrs(&mut addrs);
 
         loop {
+            if Instant::now() >= join_deadline {
+                bail!("join room timed out after 30s");
+            }
             if attempt >= 100 {
                 bail!("no free automatic IP after 100 attempts");
             }
@@ -221,15 +265,22 @@ impl RoomPubSub {
 
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let remaining = deadline
-                    .checked_duration_since(Instant::now())
-                    .context("join response timeout")?;
-                let (from, data) = match tokio::time::timeout(remaining, rx.recv()).await {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let received = tokio::select! {
+                    _ = shutdown.changed() => bail!("shutdown requested while joining room"),
+                    result = tokio::time::timeout(remaining, rx.recv()) => result,
+                };
+                let (from, data) = match received {
                     Ok(Some(v)) => v,
                     Ok(None) => bail!("pubsub subscription closed"),
                     Err(_) => break,
                 };
                 if from.to_bytes() == self.ctx.self_peer.0 {
+                    continue;
+                }
+                if !self.auth.is_admitted(&from) {
                     continue;
                 }
                 let Some(msg) = decode_sealed(&self.ctx.key, &self.ctx.room, &data) else {
@@ -259,7 +310,7 @@ impl RoomPubSub {
                             bail!("JoinResp bad MAC");
                         }
                         if accepted {
-                            let changed = self.roster.lock().await.merge(&members);
+                            let changed = self.roster.lock().await.merge_except(&members, self.ctx.self_peer.0);
                             crate::state::save_last_ip(
                                 &self.ctx.room,
                                 &self.ctx.self_peer.0,
@@ -321,6 +372,7 @@ impl RoomPubSub {
 
     async fn tick(&self) -> Result<()> {
         self.refresh_topic_peers().await;
+        self.relay_dir.lock().await.prune(MEMBER_TTL, Instant::now());
         let epoch = now_millis();
         let local_candidates = self
             .local_addrs
@@ -349,6 +401,39 @@ impl RoomPubSub {
             self.publish_control(&ControlMsg::Heartbeat {
                 room: self.ctx.room,
                 member,
+                mac,
+            })
+            .await?;
+        }
+        if let Some(endpoint) = self.local_relay {
+            let epoch = now_millis();
+            let mac = relay_advert_mac(
+                &self.ctx.key,
+                &self.ctx.room,
+                &self.ctx.self_peer.0,
+                &endpoint,
+                epoch,
+            );
+            self.publish_control(&ControlMsg::RelayAdvert {
+                room: self.ctx.room,
+                peer: self.ctx.self_peer.0,
+                endpoint,
+                epoch,
+                mac,
+            })
+            .await?;
+        }
+        let mut endpoints = self.relay_candidates.clone();
+        if let Some(endpoint) = self.local_relay {
+            endpoints.push(endpoint);
+        }
+        if !endpoints.is_empty() {
+            let endpoints = endpoints;
+            let mac = relay_candidates_mac(&self.ctx.key, &self.ctx.room, &self.ctx.self_peer.0, &endpoints);
+            self.publish_control(&ControlMsg::RelayCandidates {
+                room: self.ctx.room,
+                peer: self.ctx.self_peer.0,
+                endpoints,
                 mac,
             })
             .await?;
@@ -411,12 +496,13 @@ impl RoomPubSub {
         let mut forwarded = Vec::new();
         let mut heartbeats = Vec::new();
         let mut backups = Vec::new();
-        let mut promote = false;
+        let promote;
         let mut join = None;
         let mut ping = None;
         let mut status = {
             let mut tree = self.tree.lock().await;
             tree.expire_children(now);
+            tree.prune_adverts(now);
             if tree.parent_expired(now) {
                 tracing::warn!(room = %self.room_name, "tree parent lease expired; reparenting");
                 tree.clear_parent(now);
@@ -588,11 +674,13 @@ impl RoomPubSub {
         let Ok(mut status) = self.status.write() else {
             return;
         };
-        if let Some(room) = status.rooms.iter_mut().find(|r| r.room == self.room_name) {
+        let room_id = crate::protocol::room_hex(&self.ctx.room);
+        if let Some(room) = status.rooms.iter_mut().find(|r| r.room_id == room_id) {
             room.tree = tree;
         } else {
             status.rooms.push(crate::status::RoomStatus {
                 room: self.room_name.clone(),
+                room_id,
                 assigned: None,
                 tun_attached: false,
                 connections: 0,
@@ -759,7 +847,7 @@ impl RoomPubSub {
                     return Ok(());
                 }
                 if accepted {
-                    let changed = self.roster.lock().await.merge(&roster);
+                    let changed = self.roster.lock().await.merge_except(&roster, self.ctx.self_peer.0);
                     tracing::info!(%from, changed, "pubsub roster merged from JoinResp");
                     set_phase(&self.status, Phase::Online);
                     clear_error(&self.status);
@@ -790,10 +878,72 @@ impl RoomPubSub {
                     tracing::warn!(%from, "Roster bad MAC");
                     return Ok(());
                 }
-                let changed = self.roster.lock().await.merge(&members);
+                let changed = self.roster.lock().await.merge_except(&members, self.ctx.self_peer.0);
                 if changed {
                     tracing::info!(%from, version, members = members.len(), "pubsub roster updated");
                 }
+                Ok(())
+            }
+            ControlMsg::RelayCandidates {
+                room,
+                peer,
+                endpoints,
+                mac,
+            } => {
+                if room != self.ctx.room {
+                    return Ok(());
+                }
+                if relay_candidates_mac(&self.ctx.key, &self.ctx.room, &peer, &endpoints) != mac {
+                    tracing::warn!(%from, "RelayCandidates bad MAC");
+                    return Ok(());
+                }
+                let endpoints: Vec<_> = endpoints
+                    .into_iter()
+                    .filter(|endpoint| {
+                        endpoint.port() != 0
+                            && !endpoint.ip().is_unspecified()
+                            && !endpoint.ip().is_loopback()
+                            && !endpoint.ip().is_multicast()
+                    })
+                    .take(32)
+                    .collect();
+                self.relay_dir
+                    .lock()
+                    .await
+                    .record_candidates(peer, endpoints, Instant::now());
+                Ok(())
+            }
+            ControlMsg::RelayAdvert {
+                room,
+                peer,
+                endpoint,
+                epoch,
+                mac,
+            } => {
+                if room != self.ctx.room {
+                    return Ok(());
+                }
+                if relay_advert_mac(&self.ctx.key, &self.ctx.room, &peer, &endpoint, epoch) != mac {
+                    tracing::warn!(%from, "RelayAdvert bad MAC");
+                    return Ok(());
+                }
+                // A stable external endpoint is a hard requirement. Never
+                // accept unspecified, loopback, multicast, or private
+                // observed addresses as a public meeting relay.
+                let ip = endpoint.ip();
+                if endpoint.port() == 0
+                    || ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                {
+                    tracing::warn!(%from, %endpoint, "RelayAdvert unusable endpoint");
+                    return Ok(());
+                }
+                self.relay_dir
+                    .lock()
+                    .await
+                    .record(peer, endpoint, Instant::now());
+                tracing::debug!(%from, %endpoint, "relay capability advertised");
                 Ok(())
             }
             ControlMsg::Heartbeat { room, member, mac } => {
@@ -874,7 +1024,7 @@ impl RoomPubSub {
                     tracing::warn!(%from, "invalid tree advert path");
                     return Ok(());
                 }
-                if tree.parent == Some(peer) {
+                if peer == from_bytes && tree.parent == Some(peer) {
                     tree.mark_parent_seen(peer, now);
                 }
                 let status = tree_status(&tree);

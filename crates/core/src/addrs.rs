@@ -18,6 +18,9 @@ pub struct LocalAddrs {
     pub advertise: Option<SocketAddr>,
     /// Local interface address derived from the route to a known seed.
     pub derived: Option<SocketAddr>,
+    /// IPv4 addresses of physical, up interfaces (netdev), paired with the
+    /// local listen port. Public/observed addresses still rank first.
+    pub physical: Vec<SocketAddr>,
     /// Addresses observed by peers / UPnP.
     pub observed: Vec<SocketAddr>,
     observed_seen: HashMap<SocketAddr, Instant>,
@@ -29,18 +32,35 @@ impl LocalAddrs {
         listen: Option<SocketAddr>,
         advertise: Option<SocketAddr>,
         derived: Option<SocketAddr>,
+        physical: Vec<SocketAddr>,
         observed: Vec<SocketAddr>,
     ) -> Self {
         let mut out = Self {
             listen,
             advertise,
             derived,
+            physical: Vec::new(),
             observed: Vec::new(),
             observed_seen: HashMap::new(),
             revision: 0,
         };
+        out.replace_physical(physical);
         out.replace_observed(observed);
         out
+    }
+
+    /// Replace the physical-interface address set. Returns true when it
+    /// changed (order-insensitive).
+    pub fn replace_physical(&mut self, mut physical: Vec<SocketAddr>) -> bool {
+        physical.retain(|addr| addr.is_ipv4() && !addr.ip().is_loopback());
+        physical.sort_by_key(|addr| (scope_rank(*addr), *addr));
+        dedupe_addrs(&mut physical);
+        if self.physical == physical {
+            return false;
+        }
+        self.physical = physical;
+        self.revision = self.revision.saturating_add(1);
+        true
     }
 
     /// Update the observed set; returns true when the deduplicated set changed.
@@ -83,9 +103,13 @@ impl LocalAddrs {
                 out.push(addr);
             }
         }
-        if let Some(addr) = self.derived {
+        if let Some(addr) = self
+            .derived
+            .filter(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
+        {
             out.push(addr);
         }
+        out.extend(self.physical.iter().copied());
         for addr in &self.observed {
             if scope_rank(*addr) != 0 {
                 out.push(*addr);
@@ -168,7 +192,7 @@ mod tests {
             IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap()),
             9000,
         );
-        let mut local = LocalAddrs::new(None, None, None, vec![v4]);
+        let mut local = LocalAddrs::new(None, None, None, Vec::new(), vec![v4]);
         local.replace_observed(vec![v6]);
         assert!(local.observed.contains(&v4));
         assert!(local.observed.contains(&v6));
@@ -180,6 +204,7 @@ mod tests {
             Some(addr([0, 0, 0, 0], 9000)),
             Some(addr([114, 86, 137, 31], 9000)),
             Some(addr([192, 168, 1, 2], 9000)),
+            Vec::new(),
             vec![addr([114, 86, 137, 31], 51234)],
         );
         let candidates = local.candidates();
@@ -194,6 +219,7 @@ mod tests {
             None,
             Some(addr([114, 86, 137, 31], 9000)),
             None,
+            Vec::new(),
             vec![addr([203, 0, 113, 7], 51234)],
         );
         assert!(local.candidates().contains(&addr([114, 86, 137, 31], 9000)));
@@ -205,6 +231,7 @@ mod tests {
             None,
             None,
             None,
+            Vec::new(),
             vec![
                 addr([114, 86, 137, 31], 51234),
                 addr([114, 86, 137, 31], 51234),

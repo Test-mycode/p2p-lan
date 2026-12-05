@@ -1,14 +1,14 @@
 //! User-facing configuration and validation.
 
-use crate::protocol::validate_ip;
+use crate::protocol::{room_id, validate_ip};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-/// Conservative default that survives IPv4/IPv6, direct paths, and the
-/// 74-byte tree-relay envelope even when the path MTU is only 1280.
+/// Conservative default that survives IPv4/IPv6, direct paths, and MASQUE
+/// outer encapsulation even when the path MTU is only 1280.
 pub const DEFAULT_MTU: u16 = 1100;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -142,7 +142,13 @@ impl CoreConfig {
         ensure!(!specs.is_empty(), "至少需要一个房间");
         let mut tun_names = std::collections::HashSet::new();
         let mut subnets = std::collections::HashSet::new();
+        let mut room_ids = std::collections::HashSet::new();
         for spec in &specs {
+            ensure!(
+                room_ids.insert(room_id(&spec.room, &spec.password)),
+                "房间 {} 与同一密码重复",
+                spec.room
+            );
             ensure!(!spec.room.is_empty(), "房间号不能为空");
             ensure!(
                 (576..=1400).contains(&spec.mtu),
@@ -161,8 +167,10 @@ impl CoreConfig {
                 spec.observer_parents <= 8,
                 "observer parent 数必须在 0..=8 之间"
             );
-            validate_password(&spec.password)?;
-            let (net, len) = parse_cidr(&spec.subnet)?;
+            validate_password(&spec.password)
+                .with_context(|| format!("房间 {} 密码无效", spec.room))?;
+            let (net, len) = parse_cidr(&spec.subnet)
+                .with_context(|| format!("房间 {} 子网无效", spec.room))?;
             if let Some(ip) = spec.ip {
                 validate_ip(ip, net, len)?;
             }
@@ -182,6 +190,36 @@ impl CoreConfig {
         }
         Ok(())
     }
+}
+
+/// Validate one room spec without cross-room uniqueness checks.
+pub(crate) fn validate_room_spec(spec: &RoomSpec) -> Result<()> {
+    ensure!(!spec.room.is_empty(), "房间号不能为空");
+    ensure!(
+        (576..=1400).contains(&spec.mtu),
+        "MTU 必须在 576..=1400 之间"
+    );
+    ensure!(
+        (1..=64).contains(&spec.max_tree_children),
+        "tree child 上限必须在 1..=64 之间"
+    );
+    ensure!(
+        !(spec.relay_only && spec.defer_tun),
+        "relay_only 房间不能同时 defer_tun: {}",
+        spec.room
+    );
+    ensure!(
+        spec.observer_parents <= 8,
+        "observer parent 数必须在 0..=8 之间"
+    );
+    validate_password(&spec.password)
+        .with_context(|| format!("房间 {} 密码无效", spec.room))?;
+    let (net, len) = parse_cidr(&spec.subnet)
+        .with_context(|| format!("房间 {} 子网无效", spec.room))?;
+    if let Some(ip) = spec.ip {
+        validate_ip(ip, net, len)?;
+    }
+    Ok(())
 }
 
 /// Default node display name from the OS hostname.
@@ -231,7 +269,8 @@ pub(crate) fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8)> {
     let net: Ipv4Addr = addr.parse().with_context(|| format!("bad subnet {s}"))?;
     let len: u8 = len.parse().with_context(|| format!("bad prefix {s}"))?;
     ensure!(len <= 32, "subnet prefix must be <= 32");
-    Ok((net, len))
+    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+    Ok((Ipv4Addr::from(u32::from(net) & mask), len))
 }
 
 /// Resolve operator-provided `host:port` / `ip:port` endpoints. DNS names may

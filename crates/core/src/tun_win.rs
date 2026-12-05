@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
+use bytes::Bytes;
 use tokio::sync::mpsc;
 
 /// Official WireGuard Wintun 0.14.1 amd64, SHA256 e5da8447…afce.
@@ -32,6 +33,14 @@ impl WintunTun {
             dev.set_mtu(mtu).context("lower TUN MTU after creation")?;
         }
         let actual = dev.name().context("read TUN interface name")?;
+        let iface = actual.clone();
+        // Opt-in only: the replay itself is valid, but on this Windows build it
+        // invalidates WFP connection state (inbound replies are dropped). Keep the
+        // tested no-replay path as the default until that is root-caused.
+        if std::env::var_os("P2P_WIN_REAPPLY").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            crate::netcfg::reapply_address(&iface, ip);
+        }
         Ok(Self {
             name: actual,
             dev: Arc::new(dev),
@@ -39,15 +48,15 @@ impl WintunTun {
     }
 
     /// Spawn an async reader; returns raw IPv4 packets as owned byte vectors.
-    pub fn spawn_reader(&self) -> Result<mpsc::Receiver<Vec<u8>>> {
+    pub fn spawn_reader(&self) -> Result<(mpsc::Receiver<Bytes>, tokio::task::JoinHandle<()>)> {
         let (tx, rx) = mpsc::channel(1024);
         let dev = Arc::clone(&self.dev);
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             let mut buf = vec![0u8; 65_536];
             loop {
                 match dev.recv(&mut buf).await {
                     Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).await.is_err() {
+                        if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
                             return; // consumer gone
                         }
                     }
@@ -58,7 +67,7 @@ impl WintunTun {
                 }
             }
         });
-        Ok(rx)
+        Ok((rx, reader))
     }
 
     pub async fn send(&self, packet: &[u8]) -> Result<()> {

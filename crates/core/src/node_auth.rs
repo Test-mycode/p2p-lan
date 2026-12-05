@@ -67,6 +67,7 @@ pub struct NodeAuth {
     pending: Mutex<HashMap<[u8; 32], [u8; 16]>>,
     /// Per-peer next auth attempt and current backoff.
     retry: Mutex<HashMap<[u8; 32], (Instant, Duration)>>,
+    inbound_rate: Mutex<HashMap<[u8; 32], (Instant, u32)>>,
 }
 
 impl NodeAuth {
@@ -83,6 +84,7 @@ impl NodeAuth {
             keys: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             retry: Mutex::new(HashMap::new()),
+            inbound_rate: Mutex::new(HashMap::new()),
         })
     }
 
@@ -178,31 +180,28 @@ impl NodeAuth {
                     .key_for(peer)
                     .map(|key| hello_mac(&key, &peer, &self.local, &nonce) == mac)
                     .unwrap_or(false);
-                let (accepted, reason) = if verified {
-                    self.admit(peer);
-                    (true, String::new())
-                } else {
-                    (false, "node password mismatch".to_owned())
-                };
+                if !verified {
+                    // Never return a MAC computed with the real node key on a
+                    // failed Hello: that would be an offline password oracle.
+                    tracing::warn!(%from, "node auth rejected via hello");
+                    return true;
+                }
+                self.admit(peer);
                 if let Some(key) = self.key_for(peer) {
                     let resp = AuthMsg::Resp {
                         server: self.local,
                         client: peer,
                         nonce,
-                        accepted,
-                        reason,
-                        mac: resp_mac(&key, &peer, &self.local, &nonce, accepted),
+                        accepted: true,
+                        reason: String::new(),
+                        mac: resp_mac(&key, &peer, &self.local, &nonce, true),
                     };
                     let _ = self
                         .transport
                         .send_to_peer(from, GossipStreamType::Bulk, Bytes::from(encode(&resp)))
                         .await;
                 }
-                if accepted {
-                    tracing::info!(%from, "node auth accepted via hello");
-                } else {
-                    tracing::warn!(%from, "node auth rejected via hello");
-                }
+                tracing::info!(%from, "node auth accepted via hello");
             }
             AuthMsg::Resp {
                 server,
@@ -285,6 +284,10 @@ impl NodeAuth {
                         tracing::debug!(%peer, %err, "node auth hello failed");
                     }
                 }
+                let prune_now = Instant::now();
+                if let Ok(mut rates) = auth.inbound_rate.lock() {
+                    rates.retain(|_, (seen, _)| prune_now.duration_since(*seen) <= Duration::from_secs(2));
+                }
                 tokio::time::sleep(TICK).await;
             }
         });
@@ -295,6 +298,21 @@ impl NodeAuth {
 impl BulkHandler for NodeAuth {
     async fn handle_bulk(&self, peer: ant_quic::PeerId, data: Bytes) -> LinkResult<Option<Bytes>> {
         let peer = GossipPeerId::new(peer.0);
+        {
+            const WINDOW: Duration = Duration::from_secs(1);
+            const MAX_PER_WINDOW: u32 = 32;
+            let now = Instant::now();
+            let mut rates = self.inbound_rate.lock().expect("node auth rate poisoned");
+            let entry = rates.entry(peer.to_bytes()).or_insert((now, 0));
+            if now.duration_since(entry.0) > WINDOW {
+                *entry = (now, 0);
+            }
+            if entry.1 >= MAX_PER_WINDOW {
+                tracing::warn!(%peer, "node auth inbound rate limited");
+                return Ok(None);
+            }
+            entry.1 = entry.1.saturating_add(1);
+        }
         NodeAuth::handle_auth_bulk(self, peer, data.as_ref()).await;
         Ok(None)
     }

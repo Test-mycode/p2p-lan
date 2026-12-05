@@ -71,6 +71,22 @@ pub enum ControlMsg {
         member: Member,
         mac: [u8; 32],
     },
+    /// Explicit relay capability with a stable external endpoint.
+    RelayAdvert {
+        room: [u8; 32],
+        peer: [u8; 32],
+        endpoint: SocketAddr,
+        epoch: u64,
+        mac: [u8; 32],
+    },
+    /// Candidate relay endpoints known by this member. Only the union is
+    /// used for selection; no client-side load estimate is inferred.
+    RelayCandidates {
+        room: [u8; 32],
+        peer: [u8; 32],
+        endpoints: Vec<SocketAddr>,
+        mac: [u8; 32],
+    },
     /// Removed member; receivers must not re-add it from stale gossip.
     Tombstone {
         room: [u8; 32],
@@ -326,6 +342,27 @@ pub fn roster_mac(
     mac(key, &[b"roster", &body])
 }
 
+pub fn relay_candidates_mac(
+    key: &[u8; 32],
+    room: &[u8; 32],
+    peer: &[u8; 32],
+    endpoints: &[SocketAddr],
+) -> [u8; 32] {
+    let body = serde_json::to_vec(&(room, peer, endpoints)).expect("relay candidates");
+    mac(key, &[b"relay-candidates", &body])
+}
+
+pub fn relay_advert_mac(
+    key: &[u8; 32],
+    room: &[u8; 32],
+    peer: &[u8; 32],
+    endpoint: &SocketAddr,
+    epoch: u64,
+) -> [u8; 32] {
+    let body = serde_json::to_vec(&(room, peer, endpoint, epoch)).expect("relay advert");
+    mac(key, &[b"relay-advert", &body])
+}
+
 pub fn heartbeat_mac(key: &[u8; 32], room: &[u8; 32], member: &Member) -> [u8; 32] {
     let body = serde_json::to_vec(&(room, member)).expect("heartbeat");
     mac(key, &[b"heartbeat", &body])
@@ -339,6 +376,15 @@ pub fn tombstone_mac(
 ) -> [u8; 32] {
     let body = serde_json::to_vec(&(room, peer, removed_epoch)).expect("tombstone");
     mac(key, &[b"tombstone", &body])
+}
+
+pub fn room_hex(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 pub fn now_millis() -> u64 {
@@ -429,6 +475,15 @@ impl Roster {
         self.version = self.version.saturating_add(1);
         self.seen.insert(member.peer, Instant::now());
         self.members.insert(member.peer, member).is_none()
+    }
+
+    pub fn merge_except(&mut self, incoming: &[Member], exclude: [u8; 32]) -> bool {
+        let filtered: Vec<Member> = incoming
+            .iter()
+            .filter(|member| member.peer != exclude)
+            .cloned()
+            .collect();
+        self.merge(&filtered)
     }
 
     pub fn merge(&mut self, incoming: &[Member]) -> bool {
@@ -542,10 +597,6 @@ impl Roster {
             .retain(|_, seen| now.duration_since(*seen) <= ttl);
     }
 
-    pub fn lookup_ip(&self, ip: Ipv4Addr) -> Option<PeerId> {
-        self.owner_of(ip)
-    }
-
     /// Deterministic IP owner: lowest PeerId wins if a conflict slipped through.
     pub fn owner_of(&self, ip: Ipv4Addr) -> Option<PeerId> {
         self.members
@@ -555,30 +606,18 @@ impl Roster {
             .map(|m| m.peer_id())
     }
 
-    pub fn conflicts(&self) -> Vec<(Ipv4Addr, Vec<PeerId>)> {
-        let mut by_ip: HashMap<Ipv4Addr, Vec<PeerId>> = HashMap::new();
-        for m in self.members.values() {
-            by_ip.entry(m.ip).or_default().push(m.peer_id());
-        }
-        let mut out: Vec<(Ipv4Addr, Vec<PeerId>)> = by_ip
-            .into_iter()
-            .filter(|(_, peers)| peers.len() > 1)
-            .collect();
-        out.sort_by_key(|(ip, _)| *ip);
-        for (_, peers) in &mut out {
-            peers.sort();
-        }
-        out
-    }
-
     pub fn get(&self, peer: &PeerId) -> Option<&Member> {
         self.members.get(&peer.0)
     }
 
-    pub fn remove(&mut self, peer: &PeerId) -> bool {
-        let removed = self.members.contains_key(&peer.0);
-        self.tombstone(peer.0, Instant::now());
-        removed
+    pub fn ip_for(&self, peer: &PeerId) -> Option<Ipv4Addr> {
+        self.members.get(&peer.0).map(|m| m.ip)
+    }
+
+    pub fn lookup_ip_addrs(&self, ip: Ipv4Addr) -> Option<(PeerId, Vec<SocketAddr>)> {
+        let peer = self.owner_of(ip)?;
+        let member = self.members.get(&peer.0)?;
+        Some((peer, member.addrs.clone()))
     }
 
     pub fn members(&self) -> Vec<Member> {

@@ -3,8 +3,11 @@
 //! Production code should replace `netsh` / `ip` with lanfabric's
 //! `node-core/src/win_net.rs` and `nl_route.rs`.
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
+#[cfg(any(windows, target_os = "linux"))]
+use anyhow::{Context, bail};
 use std::net::Ipv4Addr;
+#[cfg(any(windows, target_os = "linux"))]
 use std::process::Command;
 
 #[cfg(windows)]
@@ -100,5 +103,33 @@ pub fn configure_route(iface: &str, net: Ipv4Addr, len: u8) -> Result<()> {
     let prefix = format!("{net}/{len}");
     ip(&["route", "replace", &prefix, "dev", iface])?;
     tracing::info!(iface, %net, len, "room subnet route installed");
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn remove_route(iface: &str, net: Ipv4Addr, len: u8) -> Result<()> {
+    let prefix = format!("{net}/{len}");
+    netsh(&[
+        "interface",
+        "ipv4",
+        "delete",
+        "route",
+        &prefix,
+        &format!("interface={iface}"),
+    ])?;
+    tracing::info!(iface, %net, len, "room subnet route removed");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn remove_route(iface: &str, net: Ipv4Addr, len: u8) -> Result<()> {
+    let prefix = format!("{net}/{len}");
+    ip(&["route", "delete", &prefix, "dev", iface])?;
+    tracing::info!(iface, %net, len, "room subnet route removed");
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub fn remove_route(_iface: &str, _net: Ipv4Addr, _len: u8) -> Result<()> {
     Ok(())
 }

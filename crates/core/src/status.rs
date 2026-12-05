@@ -60,6 +60,7 @@ pub struct TreeStatus {
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct RoomStatus {
     pub room: String,
+    pub room_id: String,
     pub assigned: Option<Ipv4Addr>,
     pub tun_attached: bool,
     pub connections: usize,
@@ -78,6 +79,8 @@ pub struct Status {
     pub listen_addr: Option<String>,
     pub advertise_addr: Option<String>,
     pub derived_addr: Option<String>,
+    /// IPv4 addresses of physical, up interfaces, paired with the local port.
+    pub physical_addrs: Vec<String>,
     pub observed_addrs: Vec<String>,
     pub rooms: Vec<RoomStatus>,
 }

@@ -2,10 +2,12 @@
 
 use crate::addrs::{LocalAddrs, filter_observed};
 use crate::command::{CoreCommand, RoomCommand};
-use crate::config::{CoreConfig, RoomSpec};
+use crate::config::{CoreConfig, RoomSpec, parse_cidr};
+use crate::netinfo;
 use crate::identity;
 use crate::node_auth::NodeAuth;
 use crate::registry::ConnectionRegistry;
+use crate::relay_pool::RelayDirectory;
 use crate::room_manager::RoomManager;
 use crate::status::{Phase, Status, StatusHandle, clear_error, set_error, set_phase};
 use ant_quic::P2pEndpoint;
@@ -16,7 +18,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 pub struct CoreHandle {
     pub status: StatusHandle,
@@ -59,15 +61,17 @@ impl CoreHandle {
     }
 
     /// Remove a non-primary room at runtime.
-    pub fn remove_room(&self, room: &str) {
-        let _ = self.rooms.send(RoomCommand::Remove(room.to_owned()));
+    pub fn remove_room(&self, room_id: [u8; 32]) {
+        let _ = self.rooms.send(RoomCommand::Remove(room_id));
     }
 
     /// Attach the TUN data plane to a room that was started with
     /// `RoomSpec::defer_tun`. Android calls this after VpnService returns the
     /// assigned interface descriptor.
-    pub fn attach_tun(&self, room: &str) {
-        let _ = self.rooms.send(RoomCommand::AttachTun(room.to_owned()));
+    pub fn attach_tun(&self, room_id: [u8; 32]) -> anyhow::Result<()> {
+        self.rooms
+            .send(RoomCommand::AttachTun(room_id))
+            .map_err(|_| anyhow::anyhow!("core stopped before TUN attach"))
     }
 
     pub fn is_running(&self) -> bool {
@@ -195,10 +199,19 @@ pub async fn run_core(
     spawn_seed_connectors(Arc::clone(&transport), known_peers);
     let listen = endpoint.local_addr();
     let derived = derive_advertise(&config, &endpoint).await;
+    let excluded_subnets: Vec<(Ipv4Addr, u8)> = config
+        .room_specs()
+        .iter()
+        .filter_map(|spec| parse_cidr(&spec.subnet).ok())
+        .collect();
+    let physical = listen
+        .map(|addr| netinfo::physical_ipv4_endpoints(addr.port(), &excluded_subnets))
+        .unwrap_or_default();
     let local_addrs = Arc::new(RwLock::new(LocalAddrs::new(
         listen,
         config.advertise,
-        Some(derived),
+        derived,
+        physical,
         filter_observed(endpoint.all_external_addrs(), &blocked_observed_ips),
     )));
     let self_addrs = local_addrs
@@ -216,7 +229,7 @@ pub async fn run_core(
         peer = %self_peer.to_hex(),
         ?listen,
         ?config.advertise,
-        derived = %derived,
+        ?derived,
         addrs = ?self_addrs,
         "gossip endpoint ready"
     );
@@ -225,15 +238,18 @@ pub async fn run_core(
         Arc::clone(&local_addrs),
         Arc::clone(&status),
         Arc::clone(&blocked_observed_ips),
+        excluded_subnets,
     );
 
     let (registry, inbound_rx) = ConnectionRegistry::new(
         Arc::clone(&endpoint),
         config.max_conn,
         std::time::Duration::from_secs(config.keepalive_secs),
+        config.relay_nodes.clone(),
     );
     registry.spawn_keepalive();
     registry.spawn_upgrades();
+    registry.spawn_relay_probes();
     spawn_inbound_registry(
         Arc::clone(&transport),
         Arc::clone(&endpoint),
@@ -241,17 +257,25 @@ pub async fn run_core(
         Arc::clone(&auth),
     );
 
+    let relay_dir = Arc::new(Mutex::new(RelayDirectory::default()));
+    let local_relay = config
+        .advertise
+        .filter(|_| endpoint.relay_service_enabled());
     let manager = RoomManager::new(
         Arc::clone(&gossip),
         Arc::clone(&auth),
         Arc::clone(&local_addrs),
         Arc::clone(&registry),
         inbound_rx,
+        relay_dir,
+        local_relay,
+        config.relay_nodes.clone(),
         Arc::clone(&status),
         config.node_name.clone(),
         config.gossip_secs,
         !config.peers.is_empty(),
         config.peers.clone(),
+        shutdown.clone(),
     );
     let mut commands = Some(commands);
     for (index, spec) in specs.iter().enumerate() {
@@ -271,33 +295,32 @@ pub async fn run_core(
             while let Some(command) = room_commands.recv().await {
                 match command {
                     RoomCommand::Add(spec) => {
-                        if manager.has_room(&spec.room).await {
-                            tracing::warn!(room = %spec.room, "runtime room add ignored: duplicate");
-                            continue;
-                        }
                         match manager.add_room(&spec, None, false).await {
                             Ok(()) => tracing::info!(room = %spec.room, "runtime room added"),
                             Err(err) => {
-                                tracing::warn!(room = %spec.room, %err, "runtime room add failed")
+                                tracing::warn!(room = %spec.room, %err, "runtime room add failed");
+                                set_error(&status, format!("加入房间 {} 失败: {err:#}", spec.room));
                             }
                         }
                     }
                     RoomCommand::Remove(room) => {
-                        if manager.remove_room(&room).await {
-                            tracing::info!(%room, "runtime room removed");
+                        let room_hex = crate::protocol::room_hex(&room);
+                        if manager.remove_room(room).await {
+                            tracing::info!(room = %room_hex, "runtime room removed");
                         } else {
-                            tracing::warn!(%room, "runtime room remove ignored: not found or primary");
+                            tracing::warn!(room = %room_hex, "runtime room remove ignored: not found or primary");
                         }
                     }
                     RoomCommand::AttachTun(room) => {
-                        match manager.attach_tun(&room).await {
+                        let room_hex = crate::protocol::room_hex(&room);
+                        match manager.attach_tun(room).await {
                             Ok(()) => {
                                 clear_error(&status);
-                                tracing::info!(%room, "runtime TUN attached");
+                                tracing::info!(room = %room_hex, "runtime TUN attached");
                             }
                             Err(err) => {
                                 set_error(&status, format!("附加 TUN 失败: {err:#}"));
-                                tracing::warn!(%room, %err, "runtime TUN attach failed");
+                                tracing::warn!(room = %room_hex, %err, "runtime TUN attach failed");
                             }
                         }
                     }
@@ -314,6 +337,8 @@ pub async fn run_core(
 
     wait_shutdown(shutdown).await;
     runtime_handle.shutdown().await;
+    #[cfg(target_os = "android")]
+    crate::clear_android_tun_fd();
     set_phase(&status, Phase::Stopped);
     Ok(())
 }
@@ -358,7 +383,7 @@ fn spawn_membership_sync(
     });
 }
 
-async fn derive_advertise(config: &CoreConfig, endpoint: &P2pEndpoint) -> SocketAddr {
+async fn derive_advertise(config: &CoreConfig, endpoint: &P2pEndpoint) -> Option<SocketAddr> {
     let port = endpoint
         .local_addr()
         .map(|a| a.port())
@@ -368,8 +393,8 @@ async fn derive_advertise(config: &CoreConfig, endpoint: &P2pEndpoint) -> Socket
         .first()
         .copied()
         .unwrap_or_else(|| "1.1.1.1:80".parse().expect("literal address"));
-    let ip = local_ip_toward(target).await.unwrap_or(Ipv4Addr::LOCALHOST);
-    SocketAddr::new(IpAddr::V4(ip), port)
+    let ip = local_ip_toward(target).await?;
+    Some(SocketAddr::new(IpAddr::V4(ip), port))
 }
 
 async fn local_ip_toward(target: SocketAddr) -> Option<Ipv4Addr> {
@@ -389,6 +414,7 @@ fn publish_local_addrs(status: &StatusHandle, addrs: &RwLock<LocalAddrs>) {
         s.listen_addr = local.listen.map(|a| a.to_string());
         s.advertise_addr = local.advertise.map(|a| a.to_string());
         s.derived_addr = local.derived.map(|a| a.to_string());
+        s.physical_addrs = local.physical.iter().map(|a| a.to_string()).collect();
         s.observed_addrs = local.observed.iter().map(|a| a.to_string()).collect();
     }
 }
@@ -398,11 +424,15 @@ fn spawn_local_addr_refresh(
     local_addrs: Arc<RwLock<LocalAddrs>>,
     status: StatusHandle,
     blocked_ips: Arc<HashSet<IpAddr>>,
+    excluded_subnets: Vec<(Ipv4Addr, u8)>,
 ) {
     tokio::spawn(async move {
         loop {
             let observed = filter_observed(endpoint.all_external_addrs(), &blocked_ips);
             let listen = endpoint.local_addr();
+            let physical = listen
+                .map(|addr| netinfo::physical_ipv4_endpoints(addr.port(), &excluded_subnets))
+                .unwrap_or_default();
             let changed = {
                 let Ok(mut local) = local_addrs.write() else {
                     return;
@@ -410,7 +440,8 @@ fn spawn_local_addr_refresh(
                 let listen_changed = local.listen != listen;
                 local.listen = listen;
                 let observed_changed = local.replace_observed(observed);
-                listen_changed || observed_changed
+                let physical_changed = local.replace_physical(physical);
+                listen_changed || observed_changed || physical_changed
             };
             if changed {
                 publish_local_addrs(&status, &local_addrs);

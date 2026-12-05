@@ -25,12 +25,15 @@ pub(crate) fn load_or_generate() -> Result<MlDsaKeyPair> {
             .with_context(|| format!("create identity dir {}", parent.display()))?;
     }
     let bytes = key.to_bytes().context("serialize identity")?;
-    std::fs::write(&path, &bytes).with_context(|| format!("write identity {}", path.display()))?;
+    let tmp = path.with_extension("bin.tmp");
+    std::fs::write(&tmp, &bytes).with_context(|| format!("write identity temp {}", tmp.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
+    let _ = std::fs::remove_file(&path);
+    std::fs::rename(&tmp, &path).with_context(|| format!("replace identity {}", path.display()))?;
     tracing::info!(path = %path.display(), peer = %key.peer_id(), "generated identity");
     Ok(key)
 }

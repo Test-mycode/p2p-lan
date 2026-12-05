@@ -360,6 +360,27 @@ mod app {
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
 
+    fn member_path(member: &p2p_lan::MemberStatus) -> &'static str {
+        if let Some(method) = member.method.as_deref() {
+            let lower = method.to_ascii_lowercase();
+            if lower.contains("relay") {
+                "中继"
+            } else if method.eq_ignore_ascii_case("inbound") {
+                "入站"
+            } else if method.starts_with("Direct") {
+                "直连"
+            } else if lower.contains("holepunch") {
+                "打洞"
+            } else {
+                "其他"
+            }
+        } else if member.relayed {
+            "中继"
+        } else {
+            "-"
+        }
+    }
+
     #[derive(Clone, Serialize, Deserialize)]
     struct SavedRoom {
         room: String,
@@ -1039,7 +1060,6 @@ mod app {
                         Ok(spec) => match &self.core {
                             Some(core) => {
                                 core.add_room(spec);
-                                self.error = None;
                             }
                             None => self.error = Some("先启动核心再运行时加入房间".to_owned()),
                         },
@@ -1047,10 +1067,11 @@ mod app {
                     }
                 }
                 if let Some(index) = runtime_remove {
-                    let room = self.extra_rooms[index].room.trim().to_owned();
+                    let room = self.extra_rooms[index].clone();
+                    let room_id = p2p_lan::room_id(room.room.trim(), &room.password);
                     match &self.core {
                         Some(core) => {
-                            core.remove_room(&room);
+                            core.remove_room(room_id);
                             self.error = None;
                         }
                         None => self.error = Some("先启动核心再运行时移除房间".to_owned()),
@@ -1253,11 +1274,7 @@ mod app {
                                 ui.monospace(&m.name).on_hover_text(&m.name);
                                 ui.monospace(m.ip.as_str());
                                 ui.colored_label(state_color, state);
-                                let path = m
-                                    .method
-                                    .as_deref()
-                                    .or_else(|| m.relayed.then_some("relay"));
-                                ui.monospace(path.unwrap_or("-"));
+                                ui.monospace(member_path(m));
                                 if m.addrs.is_empty() {
                                     ui.monospace("-");
                                 } else {
@@ -1299,11 +1316,11 @@ mod app {
             if stop_clicked {
                 self.stop();
             }
-            if reconnect_clicked {
-                if let Some(core) = &self.core {
-                    core.reconnect();
-                    self.clear_member_list(Phase::Reconnecting);
-                }
+            if reconnect_clicked && self.core.is_some() {
+                // The core has no in-place session rebuild yet; a local
+                // stop/start gives the button real semantics.
+                self.stop();
+                self.start();
             }
         }
     }
@@ -1364,7 +1381,10 @@ pub(crate) fn config_path() -> PathBuf {
         }
         let data = serde_json::to_vec_pretty(saved)
             .map_err(|err| std::io::Error::other(format!("serialize GUI fields: {err}")))?;
-        std::fs::write(path, data)
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, data)?;
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, path)
     }
 
     fn setup_fonts(ctx: &egui::Context) {

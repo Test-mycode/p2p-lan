@@ -146,9 +146,13 @@ pub fn start(config: CoreConfig) -> anyhow::Result<CoreHandle> {
 
 /// Install the VpnService fd and ask the running core to attach its TUN.
 #[cfg(target_os = "android")]
-pub fn attach_tun(handle: &CoreHandle, room: &str, fd: i32) -> anyhow::Result<()> {
+pub fn attach_tun(handle: &CoreHandle, room: &str, password: &str, fd: i32) -> anyhow::Result<()> {
     p2p_lan::install_android_tun_fd(fd)?;
-    handle.attach_tun(room);
+    let room_id = p2p_lan::room_id(room, password);
+    if let Err(err) = handle.attach_tun(room_id) {
+        p2p_lan::clear_android_tun_fd();
+        return Err(err);
+    }
     Ok(())
 }
 
