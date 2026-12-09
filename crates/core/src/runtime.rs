@@ -152,7 +152,11 @@ pub async fn run_core(
 
     let identity = identity::load_or_generate()?;
     let mut known_peers = config.peers.clone();
-    known_peers.sort();
+    known_peers.sort_by(|a, b| {
+        b.is_ipv6()
+            .cmp(&a.is_ipv6())
+            .then_with(|| a.cmp(b))
+    });
     known_peers.dedup();
     // Seed connections are owned here, not by the transport's sequential
     // known-peer loop, so one dead seed cannot delay the others.

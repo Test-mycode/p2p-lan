@@ -291,22 +291,18 @@ pub fn resolve_endpoints(inputs: &[String]) -> Result<Vec<SocketAddr>> {
                 .to_socket_addrs()
                 .with_context(|| format!("解析节点地址失败: {text}"))?
                 .collect();
-            prefer_one_ipv6(addrs)
+            addrs
         };
         ensure!(!addrs.is_empty(), "节点地址没有解析结果: {text}");
         resolved.extend(addrs);
     }
-    resolved.sort();
+    resolved.sort_by(|a, b| {
+        b.is_ipv6()
+            .cmp(&a.is_ipv6())
+            .then_with(|| a.cmp(b))
+    });
     resolved.dedup();
     Ok(resolved)
-}
-
-fn prefer_one_ipv6(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    if let Some(addr) = addrs.iter().find(|addr| addr.is_ipv6()) {
-        vec![*addr]
-    } else {
-        addrs.into_iter().take(1).collect()
-    }
 }
 
 #[cfg(test)]
@@ -342,12 +338,15 @@ mod tests {
     }
 
     #[test]
-    fn resolver_prefers_ipv6_per_input() {
-        let addrs = vec![
-            "150.158.17.73:4010".parse().unwrap(),
-            "[2402:4e00:c032:8200:4264:8f90:6efa:1]:4010".parse().unwrap(),
-        ];
-        assert_eq!(prefer_one_ipv6(addrs), vec!["[2402:4e00:c032:8200:4264:8f90:6efa:1]:4010".parse().unwrap()]);
+    fn resolver_keeps_ipv6_and_ipv4_with_ipv6_first() {
+        let resolved = resolve_endpoints(&[
+            "150.158.17.73:4010".to_owned(),
+            "[2402:4e00:c032:8200:4264:8f90:6efa:1]:4010".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved[0].is_ipv6());
+        assert!(resolved[1].is_ipv4());
     }
 
     #[test]
