@@ -10,7 +10,7 @@ use ant_quic::{LinkConn, P2pEndpoint, P2pLinkConn, PeerId, StrategyConfig};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -786,7 +786,8 @@ impl ConnectionRegistry {
                         st.conns
                             .iter()
                             .find(|(_, entry)| {
-                                entry.conn.is_open() && entry.conn.remote_addr() == addr
+                                entry.conn.is_open()
+                                    && same_endpoint(entry.conn.remote_addr(), addr)
                             })
                             .map(|(peer, _)| *peer)
                     };
@@ -805,7 +806,20 @@ impl ConnectionRegistry {
                             Ok(Ok(peer_conn)) => {
                                 let peer = peer_conn.peer_id;
                                 let metrics = me.endpoint.connection_metrics(&peer).await;
-                                let _ = me.endpoint.disconnect(&peer).await;
+                                // A probe must never tear down a real seed or
+                                // kept peer connection; addr comparison above
+                                // can miss an IPv4-mapped representation.
+                                let live = {
+                                    let st = me.state.lock().await;
+                                    st.keep.contains(&peer)
+                                        || st
+                                            .conns
+                                            .get(&peer)
+                                            .is_some_and(|entry| entry.conn.is_open())
+                                };
+                                if !live {
+                                    let _ = me.endpoint.disconnect(&peer).await;
+                                }
                                 match metrics {
                                     Some(metrics) => (true, metrics.rtt, metrics.packet_loss),
                                     None => (true, None, 0.0),
@@ -847,8 +861,35 @@ impl ConnectionRegistry {
     }
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && canonical_ip(a.ip()) == canonical_ip(b.ip())
+}
+
 pub(crate) fn is_relay_method(method: &str) -> bool {
     method.to_ascii_lowercase().contains("relay")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_mapped_endpoint_matches_plain_ipv4() {
+        let plain: SocketAddr = "150.158.17.73:4010".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:150.158.17.73]:4010".parse().unwrap();
+        assert!(same_endpoint(plain, mapped));
+        assert!(!same_endpoint(plain, "150.158.17.73:4011".parse().unwrap()));
+    }
 }
 
 fn is_direct_method(method: &str) -> bool {

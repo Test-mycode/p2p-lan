@@ -228,7 +228,15 @@ mod logging {
             eprintln!("create GUI log dir {}: {err}", parent.display());
             return None;
         }
-        let file = match OpenOptions::new().create(true).append(true).open(path) {
+        // `.append(true)` cannot truncate an existing file on Windows, so the
+        // 16 MiB cap would fail every write once reached. Open read/write and
+        // seek to the end; this keeps `set_len(0)` usable for rotation.
+        let mut file = match OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)
+        {
             Ok(file) => file,
             Err(err) => {
                 eprintln!("open GUI log {}: {err}", path.display());
@@ -236,6 +244,10 @@ mod logging {
             }
         };
         let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if let Err(err) = file.seek(SeekFrom::End(0)) {
+            eprintln!("seek GUI log {}: {err}", path.display());
+            return None;
+        }
         Some(Arc::new(Mutex::new(FileSink { file, written })))
     }
 }
