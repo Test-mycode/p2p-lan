@@ -4,7 +4,7 @@ use crate::command::{CoreCommand, parse_peer_hex};
 use crate::config::RoomSpec;
 use crate::netcfg;
 use crate::protocol::Roster;
-use crate::registry::ConnectionRegistry;
+use crate::registry::{ConnectionRegistry, is_relay_method};
 use crate::relay_pool::RelayDirectory;
 use crate::room_pubsub::RoomPubSub;
 use crate::room::RoomCtx;
@@ -284,24 +284,30 @@ pub(crate) async fn start(
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let methods = registry.conn_methods().await;
                 let kept = registry.keep_peers().await;
+                let dialing = registry.dialing_peers().await;
                 let members = roster.lock().await.members();
                 let tree = tree_status.lock().await;
                 let member_status: Vec<MemberStatus> = members
                     .iter()
                     .map(|m| {
                         let peer = m.peer_id();
-                        let direct = methods.contains_key(&peer);
+                        let method = methods.get(&peer);
+                        let connected = method.is_some();
+                        let tree_routed = !connected
+                            && peer.0 != self_peer
+                            && tree.route_next_hop(self_peer, peer.0).is_some();
                         MemberStatus {
                             peer: peer.to_hex(),
                             name: m.name.clone(),
                             ip: m.ip.to_string(),
                             addrs: m.addrs.iter().map(|a| a.to_string()).collect(),
-                            connected: direct,
-                            relayed: !direct
-                                && peer.0 != self_peer
-                                && tree.route_next_hop(self_peer, peer.0).is_some(),
+                            connected,
+                            // A control-tree route is not an actual relay path.
+                            relayed: method.is_some_and(|method| is_relay_method(method)),
+                            tree_routed,
+                            dialing: dialing.contains(&peer),
                             kept: kept.contains(&peer),
-                            method: methods.get(&peer).cloned(),
+                            method: method.cloned(),
                         }
                     })
                     .collect();

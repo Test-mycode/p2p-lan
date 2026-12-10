@@ -374,8 +374,8 @@ mod app {
             } else {
                 "其他"
             }
-        } else if member.relayed {
-            "中继"
+        } else if member.tree_routed {
+            "待建链"
         } else {
             "-"
         }
@@ -1232,16 +1232,16 @@ mod app {
                                 });
                                 let (state, state_color) = if is_self {
                                     ("self", egui::Color32::GRAY)
+                                } else if m.kept && m.connected && m.relayed {
+                                    ("中继保持", egui::Color32::YELLOW)
                                 } else if m.kept && m.connected {
                                     ("保持中", egui::Color32::LIGHT_GREEN)
-                                } else if m.kept && m.relayed {
-                                    ("中继保持", egui::Color32::YELLOW)
-                                } else if m.kept {
-                                    ("连接中", egui::Color32::YELLOW)
                                 } else if m.connected {
                                     ("临时连接", egui::Color32::LIGHT_BLUE)
-                                } else if m.relayed {
-                                    ("中继", egui::Color32::LIGHT_BLUE)
+                                } else if m.dialing {
+                                    ("连接中", egui::Color32::YELLOW)
+                                } else if m.tree_routed {
+                                    ("待建链", egui::Color32::GRAY)
                                 } else {
                                     ("known", egui::Color32::GRAY)
                                 };
@@ -1264,6 +1264,8 @@ mod app {
                                     {
                                         connect_request = Some(m.peer.clone());
                                     }
+                                } else if m.dialing {
+                                    ui.add_enabled(false, egui::Button::new("连接中"));
                                 } else if ui
                                     .add_enabled(self.core.is_some(), egui::Button::new("连接"))
                                     .clicked()

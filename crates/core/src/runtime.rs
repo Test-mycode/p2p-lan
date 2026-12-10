@@ -465,25 +465,39 @@ fn spawn_seed_connectors(transport: Arc<UdpTransportAdapter>, seeds: Vec<SocketA
         let transport = Arc::clone(&transport);
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
+            // Let the IPv6-first list get a head start; dual-stack seeds then
+            // discover the same PeerId and stop dialing independently.
+            tokio::time::sleep(Duration::from_millis(index as u64 * 250)).await;
             loop {
-                let connected = transport
-                    .connected_peers()
-                    .await
-                    .iter()
-                    .any(|(_, addr)| *addr == seed);
-                if !connected {
+                // `connected_peers()` exposes synthetic transport addresses,
+                // not the configured seed SocketAddr. Compare the PeerId that
+                // `dial_bootstrap` associated with this seed instead; matching
+                // on SocketAddr made a healthy seed look offline forever.
+                let connected = match transport.get_bootstrap_peer_id(seed).await {
+                    Some(peer) => transport
+                        .connected_peers()
+                        .await
+                        .iter()
+                        .any(|(connected_peer, _)| *connected_peer == peer),
+                    None => false,
+                };
+                let wait = if connected {
+                    Duration::from_secs(5)
+                } else {
                     match transport.dial_bootstrap(seed).await {
                         Ok(peer) => {
                             tracing::info!(%seed, %peer, "seed connected");
                             backoff = Duration::from_secs(1);
+                            Duration::from_secs(5)
                         }
                         Err(err) => {
                             tracing::warn!(%seed, %err, "seed connect failed");
                             backoff = (backoff * 2).min(Duration::from_secs(30));
+                            backoff
                         }
                     }
-                }
-                tokio::time::sleep(backoff + Duration::from_millis(index as u64 * 250)).await;
+                };
+                tokio::time::sleep(wait).await;
             }
         });
     }

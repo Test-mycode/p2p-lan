@@ -595,6 +595,8 @@ impl AndroidAppUi {
                             if ui.button("保持").clicked() {
                                 core.connect_peer(&member.peer);
                             }
+                        } else if member.dialing {
+                            ui.add_enabled(false, egui::Button::new("连接中"));
                         } else if ui.button("连接").clicked() {
                             core.connect_peer(&member.peer);
                         }
@@ -659,8 +661,8 @@ fn member_path(member: &MemberStatus) -> &'static str {
         } else {
             "其他"
         }
-    } else if member.relayed {
-        "中继"
+    } else if member.tree_routed {
+        "待建链"
     } else {
         "-"
     }
@@ -669,16 +671,16 @@ fn member_path(member: &MemberStatus) -> &'static str {
 fn member_state(member: &MemberStatus, is_self: bool) -> (&'static str, egui::Color32) {
     if is_self {
         ("self", egui::Color32::GRAY)
+    } else if member.kept && member.connected && member.relayed {
+        ("中继保持", egui::Color32::YELLOW)
     } else if member.kept && member.connected {
         ("保持中", egui::Color32::from_rgb(60, 160, 80))
-    } else if member.kept && member.relayed {
-        ("中继保持", egui::Color32::YELLOW)
-    } else if member.kept {
-        ("连接中", egui::Color32::YELLOW)
     } else if member.connected {
         ("临时连接", egui::Color32::LIGHT_BLUE)
-    } else if member.relayed {
-        ("中继", egui::Color32::LIGHT_BLUE)
+    } else if member.dialing {
+        ("连接中", egui::Color32::YELLOW)
+    } else if member.tree_routed {
+        ("待建链", egui::Color32::GRAY)
     } else {
         ("known", egui::Color32::GRAY)
     }

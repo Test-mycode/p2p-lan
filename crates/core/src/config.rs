@@ -274,9 +274,9 @@ pub(crate) fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8)> {
 }
 
 /// Resolve operator-provided `host:port` / `ip:port` endpoints. DNS names may
-/// return multiple A/AAAA records; prefer one IPv6 address per input, then
-/// fall back to one IPv4 address. This avoids multiple seed connectors for
-/// the same peer when a hostname is dual-stack.
+/// return multiple A/AAAA records; keep every unique address with IPv6 first
+/// so a missing IPv6 route can still fall back to IPv4. Seed connectors treat
+/// both families as one logical peer once the PeerId is known.
 pub fn resolve_endpoints(inputs: &[String]) -> Result<Vec<SocketAddr>> {
     let mut resolved = Vec::new();
     for input in inputs {

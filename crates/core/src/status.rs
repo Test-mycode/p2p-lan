@@ -35,7 +35,13 @@ pub struct MemberStatus {
     pub ip: String,
     pub addrs: Vec<String>,
     pub connected: bool,
+    /// An actual transport path uses relay/MASQUE, not merely a control-tree
+    /// route that could be used later.
     pub relayed: bool,
+    /// The control tree computes a next hop, but no data transport exists.
+    pub tree_routed: bool,
+    /// A lazy dial is currently in flight for this peer.
+    pub dialing: bool,
     pub kept: bool,
     pub method: Option<String>,
 }

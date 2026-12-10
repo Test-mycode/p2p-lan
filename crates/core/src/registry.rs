@@ -104,7 +104,10 @@ impl ConnectionRegistry {
                 (VecDeque::new(), true, None, false)
             } else {
                 let keep = st.keep.contains(&peer);
-                let replacing = st.upgrading.contains(&peer);
+                // Only a verified direct upgrade may replace a live path.
+                // An inbound/lazy connection racing with the upgrade must not
+                // steal the existing link.
+                let replacing = st.upgrading.contains(&peer) && is_direct_method(&method);
                 let existing_conn = st
                     .conns
                     .get(&peer)
@@ -358,17 +361,17 @@ impl ConnectionRegistry {
                     q.pop_front();
                 }
                 q.push_back(packet);
-                st.dialing.insert(peer)
+                // Several packets can arrive while the handshake is already
+                // in flight. Queue them, but keep exactly one dial per peer.
+                !st.dialing.insert(peer)
             }
         };
         if start_dial {
             tracing::info!(peer = %peer.to_hex(), "lazy dial on first packet");
             let me = Arc::clone(self);
             tokio::spawn(async move { me.dial_peer(peer).await });
-            true
-        } else {
-            true
         }
+        true
     }
 
     pub async fn note_addrs(&self, peer: PeerId, addrs: &[SocketAddr]) {
@@ -736,6 +739,10 @@ impl ConnectionRegistry {
             .collect()
     }
 
+    pub async fn dialing_peers(&self) -> HashSet<PeerId> {
+        self.state.lock().await.dialing.clone()
+    }
+
     pub fn spawn_relay_probes(self: &Arc<Self>) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -811,6 +818,10 @@ impl ConnectionRegistry {
     }
 }
 
-fn is_relay_method(method: &str) -> bool {
+pub(crate) fn is_relay_method(method: &str) -> bool {
     method.to_ascii_lowercase().contains("relay")
+}
+
+fn is_direct_method(method: &str) -> bool {
+    method.to_ascii_lowercase().contains("direct")
 }
