@@ -58,16 +58,12 @@ struct Args {
     /// Link heartbeat interval in seconds (1–60).
     #[arg(long, default_value_t = 5)]
     keepalive_secs: u64,
-    /// Serve as a candidate root for the M3 control tree.
+    /// Serve as a control-tree root and hole-punch coordinator candidate.
     #[arg(long)]
     tree_root: bool,
     /// Join as a relay/hole-punch node without creating a TUN.
     #[arg(long)]
     relay_only: bool,
-    /// Temporarily disabled: WAN coordinator FOAF competes with the
-    /// GossipRuntime receive loop. Accepted for command compatibility.
-    #[arg(long)]
-    wan_discovery: bool,
     /// Optional JSON status snapshot path.
     #[arg(long)]
     status_json: Option<PathBuf>,
@@ -100,7 +96,6 @@ impl From<Args> for CoreConfig {
             relay_nodes: Vec::new(),
             tree_root: args.tree_root,
             relay_only: args.relay_only,
-            wan_discovery: args.wan_discovery,
             rooms: Vec::new(),
         }
     }

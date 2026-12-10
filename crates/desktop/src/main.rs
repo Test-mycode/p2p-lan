@@ -467,8 +467,6 @@ mod app {
         #[serde(default = "default_keepalive")]
         keepalive_secs: u64,
         #[serde(default)]
-        wan_discovery: bool,
-        #[serde(default)]
         rooms_file: String,
         #[serde(default)]
         extra_rooms: Vec<SavedRoom>,
@@ -490,7 +488,6 @@ mod app {
         tree_root: bool,
         relay_only: bool,
         keepalive_secs: u64,
-        wan_discovery: bool,
         rooms_file: String,
         extra_rooms: Vec<SavedRoom>,
         auto_ip: bool,
@@ -556,10 +553,6 @@ mod app {
                     .as_ref()
                     .map(|s| s.keepalive_secs)
                     .unwrap_or_else(default_keepalive),
-                wan_discovery: saved
-                    .as_ref()
-                    .map(|s| s.wan_discovery)
-                    .unwrap_or(false),
                 rooms_file: saved
                     .as_ref()
                     .map(|s| s.rooms_file.clone())
@@ -600,7 +593,6 @@ mod app {
                 tree_root: self.tree_root,
                 relay_only: self.relay_only,
                 keepalive_secs: self.keepalive_secs,
-                wan_discovery: self.wan_discovery,
                 rooms_file: self.rooms_file.clone(),
                 extra_rooms: self.extra_rooms.clone(),
                 auto_ip: self.auto_ip,
@@ -784,7 +776,6 @@ mod app {
                 relay_nodes,
                 tree_root: self.tree_root,
                 relay_only: self.relay_only,
-                wan_discovery: self.wan_discovery,
                 rooms,
             };
             if let Err(err) = config.validate() {
@@ -941,8 +932,8 @@ mod app {
                             .hint_text("仅真实 UDP 端口转发时填写；否则留空"),
                     );
                     ui.end_row();
-                    ui.label("控制树 root");
-                    ui.checkbox(&mut self.tree_root, "作为 M3 控制树 root 候选");
+                    ui.label("打洞协调候选");
+                    ui.checkbox(&mut self.tree_root, "作为控制树 root / 打洞协调候选");
                     ui.end_row();
                     ui.label("纯中继");
                     ui.checkbox(&mut self.relay_only, "不创建 TUN，只转发/打洞");
@@ -952,15 +943,6 @@ mod app {
                         egui::DragValue::new(&mut self.keepalive_secs).range(1..=60),
                     )
                     .on_hover_text("已知/手动保持/近期有数据的链路发送保活包");
-                    ui.end_row();
-                    ui.label("WAN 发现");
-                    ui.add_enabled(
-                        false,
-                        egui::Checkbox::new(
-                            &mut self.wan_discovery,
-                            "暂不可用：等上游接收分发修复",
-                        ),
-                    );
                     ui.end_row();
                     ui.label("多房间 JSON");
                     ui.add(
@@ -1020,8 +1002,8 @@ mod app {
                                 ui.label("IP");
                                 ui.text_edit_singleline(&mut room.ip);
                                 ui.end_row();
-                                ui.label("控制树 root");
-                                ui.checkbox(&mut room.tree_root, "root 候选");
+                                ui.label("打洞协调候选");
+                                ui.checkbox(&mut room.tree_root, "控制树 root / 协调候选");
                                 ui.end_row();
                                 ui.label("child 上限");
                                 ui.add(

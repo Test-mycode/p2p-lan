@@ -134,14 +134,13 @@ GUI 中填写房间、密码、known peer、子网、TUN 名称和自动/固定 
 | `--node-password` | 节点准入密码；对端启用认证时必填 |
 | `--advertise` | 明确映射的公网 UDP 地址；仅在确有端口映射时填写 |
 | `--relay-node` | ant-quic relay/MASQUE 回退节点，可重复 |
-| `--tree-root` | 作为该房间控制树的候选 root |
+| `--tree-root` | 作为该房间控制树 root / 打洞协调候选 |
 | `--relay-only` | 只加入控制和 relay，不创建 TUN |
 | `--max-conn` | 最大普通连接数，relay 连接不占额度 |
 | `--gossip-secs` | roster/heartbeat 周期，默认 5 秒 |
 | `--keepalive-secs` | 链路心跳周期，1–60 秒 |
 | `--status-json` | 输出状态 JSON 路径 |
 | `--rooms-file` | 多房间 JSON 文件；非空时覆盖单房间参数 |
-| `--wan-discovery` | 实验性 WAN coordinator 发现 |
 
 ### 多房间 JSON
 
@@ -209,7 +208,7 @@ deploy/            systemd/服务示例（本地凭证文件不提交）
 - 仅 IPv4；没有 DHCP，使用自动 IPAM 或固定 IP。
 - 已知问题：ant-quic 局域网 mDNS 默认开启，当前无法配置 namespace 或关闭；同一局域网的多个房间/实例可能自动建立 transport 连接。房间控制面仍由 topic/key 隔离，但多房间 mDNS 隔离不可用。UPnP 也默认开启且当前无法关闭。
 - 子网代理、端口转发、`name.p2p` 名称解析尚未实现，只有设计文档。
-- WAN coordinator 自动发现已暂时禁用（`--wan-discovery` 仅保留兼容参数，启动时告警；等上游接收分发修复）；跨公网场景使用显式 known peer。
+- WAN coordinator 自动发现尚未实现；跨公网场景使用显式 known peer。
 - 公网高丢包链路上 relay 性能有限；TCP 性能取决于端到端 TCP 重传。
 - Windows 需要管理员；Linux 需要 root 或 `CAP_NET_ADMIN`。
 - 房间密码会保存在 GUI 本地配置中；不要在共享机器上保存敏感房间。

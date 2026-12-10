@@ -363,7 +363,7 @@ impl ConnectionRegistry {
                 q.push_back(packet);
                 // Several packets can arrive while the handshake is already
                 // in flight. Queue them, but keep exactly one dial per peer.
-                !st.dialing.insert(peer)
+                st.dialing.insert(peer)
             }
         };
         if start_dial {

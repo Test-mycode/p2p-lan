@@ -68,8 +68,6 @@ pub struct CoreConfig {
     pub tree_root: bool,
     /// Legacy single-room relay-only mode (no TUN).
     pub relay_only: bool,
-    /// Opt-in WAN coordinator discovery.
-    pub wan_discovery: bool,
     /// Optional multi-room specs. Empty means use the legacy single-room
     /// fields above.
     pub rooms: Vec<RoomSpec>,
@@ -96,7 +94,6 @@ impl Default for CoreConfig {
             relay_nodes: Vec::new(),
             tree_root: false,
             relay_only: false,
-            wan_discovery: false,
             rooms: Vec::new(),
         }
     }

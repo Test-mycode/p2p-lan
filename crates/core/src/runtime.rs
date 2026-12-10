@@ -223,12 +223,6 @@ pub async fn run_core(
         .map(|a| a.candidates())
         .unwrap_or_default();
     publish_local_addrs(&status, &local_addrs);
-    if config.wan_discovery {
-        tracing::warn!(
-            "--wan-discovery is temporarily disabled: coordinator FOAF \
-             competes with the GossipRuntime receive loop; waiting upstream"
-        );
-    }
     tracing::info!(
         peer = %self_peer.to_hex(),
         ?listen,

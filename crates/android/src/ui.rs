@@ -475,9 +475,9 @@ impl AndroidAppUi {
                         .changed();
                     ui.end_row();
 
-                    ui.label("控制树 root");
+                    ui.label("打洞协调候选");
                     *fields_changed |= ui
-                        .checkbox(&mut self.tree_root, "作为 M3 控制树 root 候选")
+                        .checkbox(&mut self.tree_root, "作为控制树 root / 打洞协调候选")
                         .changed();
                     ui.end_row();
 
