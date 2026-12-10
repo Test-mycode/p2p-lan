@@ -122,27 +122,12 @@ struct RoomDataPlane {
 }
 
 impl RoomDataPlane {
-    async fn send_packet(self: &Arc<Self>, packet: Bytes) {
-        let Some(dst) = ipv4_dst(&packet) else {
-            return;
-        };
-        if dst == self.local_ip {
-            return;
-        }
-        let member = {
-            let roster = self.roster.lock().await;
-            roster.lookup_ip_addrs(dst)
-        };
-        let Some((peer, addrs)) = member else {
-            tracing::debug!(%dst, room = %self.room, "no roster entry for destination; dropped");
-            return;
-        };
-        // Connected fast path: do not build relay candidates or sort them for
-        // a packet that merely rides an existing QUIC connection.
-        let packet = match self.registry.try_send_connected(peer, packet).await {
-            Ok(()) => return,
-            Err(packet) => packet,
-        };
+    /// Meeting relay and hole-punch coordinator for a target peer.
+    async fn dial_context(
+        &self,
+        peer: ant_quic::PeerId,
+        addrs: &[std::net::SocketAddr],
+    ) -> (Option<std::net::SocketAddr>, SmallVec<[std::net::SocketAddr; 4]>) {
         let self_peer = self.registry.endpoint.peer_id().0;
         let mut relays: SmallVec<[std::net::SocketAddr; 4]> =
             self.registry.configured_relays().into();
@@ -183,6 +168,31 @@ impl RoomDataPlane {
                 _ => None,
             }
         };
+        (coordinator, ordered_relays.into_iter().collect())
+    }
+
+    async fn send_packet(self: &Arc<Self>, packet: Bytes) {
+        let Some(dst) = ipv4_dst(&packet) else {
+            return;
+        };
+        if dst == self.local_ip {
+            return;
+        }
+        let member = {
+            let roster = self.roster.lock().await;
+            roster.lookup_ip_addrs(dst)
+        };
+        let Some((peer, addrs)) = member else {
+            tracing::debug!(%dst, room = %self.room, "no roster entry for destination; dropped");
+            return;
+        };
+        // Connected fast path: do not build relay candidates or sort them for
+        // a packet that merely rides an existing QUIC connection.
+        let packet = match self.registry.try_send_connected(peer, packet).await {
+            Ok(()) => return,
+            Err(packet) => packet,
+        };
+        let (coordinator, relays) = self.dial_context(peer, &addrs).await;
         tracing::debug!(
             %dst,
             %peer,
@@ -255,6 +265,19 @@ pub(crate) async fn start(
                                 .get(&peer)
                                 .map(|m| m.addrs.clone())
                                 .unwrap_or_default();
+                            if addrs.is_empty() {
+                                tracing::warn!(peer = %peer.to_hex(), "connect requested without addresses");
+                            }
+                            // The manually-triggered dial must use the same
+                            // meeting relay/coordinator discovery as the data
+                            // path; otherwise it can only try direct/relay and
+                            // never starts hole punching.
+                            let (coordinator, relays) =
+                                plane.dial_context(peer, &addrs).await;
+                            plane
+                                .registry
+                                .set_dial_context(peer, coordinator, &relays)
+                                .await;
                             plane.registry.keep_peer(peer, &addrs).await;
                         }
                         None => tracing::warn!(%hex, "invalid peer id from UI"),

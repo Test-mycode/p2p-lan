@@ -533,6 +533,35 @@ impl ConnectionRegistry {
         }
     }
 
+    /// Set the coordinator/relay candidates used by the next manual dial.
+    pub async fn set_dial_context(
+        &self,
+        peer: PeerId,
+        coordinator: Option<SocketAddr>,
+        relays: &[SocketAddr],
+    ) {
+        let mut st = self.state.lock().await;
+        match coordinator {
+            Some(addr) => {
+                st.coordinators.insert(peer, addr);
+            }
+            None => {
+                st.coordinators.remove(&peer);
+            }
+        }
+        if relays.is_empty() {
+            st.relays.remove(&peer);
+        } else {
+            st.relays.insert(peer, relays.to_vec());
+            for addr in relays {
+                if st.probe_addrs.len() >= 128 {
+                    break;
+                }
+                st.probe_addrs.insert(*addr);
+            }
+        }
+    }
+
     pub async fn keep_peer(self: &Arc<Self>, peer: PeerId, addrs: &[SocketAddr]) {
         let connected = {
             let mut st = self.state.lock().await;
