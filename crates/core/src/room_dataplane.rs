@@ -334,6 +334,10 @@ impl RoomDataPlane {
             tracing::debug!(%dst, room = %self.room, "no roster entry for destination; dropped");
             return;
         };
+        if self.registry.is_suppressed(peer).await {
+            tracing::debug!(%dst, %peer, room = %self.room, "destination disconnected by user; dropped");
+            return;
+        }
         // Connected fast path: do not build relay candidates or sort them for
         // a packet that merely rides an existing QUIC connection.
         let packet = match self.registry.try_send_connected(peer, packet).await {
@@ -461,7 +465,11 @@ pub(crate) async fn start(
                         None => tracing::warn!(%hex, "invalid peer id from UI"),
                     },
                     CoreCommand::Disconnect(hex) => match parse_peer_hex(&hex) {
-                        Some(peer) => plane.registry.unkeep_peer(peer).await,
+                        Some(peer) => {
+                            plane.app_relayed.lock().await.remove(&peer);
+                            plane.direct_probes.lock().await.remove(&peer);
+                            plane.registry.unkeep_peer(peer).await;
+                        }
                         None => tracing::warn!(%hex, "invalid peer id from UI"),
                     },
                 }

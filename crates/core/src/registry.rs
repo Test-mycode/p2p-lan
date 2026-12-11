@@ -970,6 +970,12 @@ impl ConnectionRegistry {
             .is_some_and(|e| e.conn.is_open())
     }
 
+    /// Whether the user explicitly disconnected this peer and it must not be
+    /// reconnected or app-relayed until an explicit connect.
+    pub async fn is_suppressed(&self, peer: PeerId) -> bool {
+        self.state.lock().await.suppressed.contains(&peer)
+    }
+
     /// One best-effort direct/hole-punch attempt for a non-known peer that is
     /// currently using the application-level relay. Never uses MASQUE relay.
     pub async fn try_direct_probe(
