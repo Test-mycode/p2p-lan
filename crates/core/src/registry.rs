@@ -859,6 +859,67 @@ impl ConnectionRegistry {
             .get(peer)
             .is_some_and(|e| e.conn.is_open())
     }
+
+    /// One best-effort direct/hole-punch attempt for a non-known peer that is
+    /// currently using the application-level relay. Never uses MASQUE relay.
+    pub async fn try_direct_probe(
+        self: &Arc<Self>,
+        peer: PeerId,
+        addrs: &[SocketAddr],
+        coordinator: Option<SocketAddr>,
+    ) -> bool {
+        if self.is_connected(&peer).await {
+            return true;
+        }
+        if self.state.lock().await.suppressed.contains(&peer) {
+            return false;
+        }
+        if addrs.is_empty() {
+            return false;
+        }
+        let mut strategy = StrategyConfig::default();
+        strategy.relay_enabled = false;
+        strategy.coordinator = coordinator;
+        strategy.max_holepunch_rounds = 3;
+        strategy.ipv4_timeout = Duration::from_secs(8);
+        strategy.ipv6_timeout = Duration::from_secs(8);
+        strategy.holepunch_timeout = Duration::from_secs(8);
+        let attempted = tokio::time::timeout(
+            CONNECT_ATTEMPT_TIMEOUT,
+            self.endpoint.connect_with_fallback_candidates(
+                addrs.to_vec(),
+                Some(strategy),
+                Some(peer),
+            ),
+        )
+        .await;
+        match attempted {
+            Ok(Ok((_conn, method))) => {
+                let method = format!("{method:?}");
+                let keep = self.state.lock().await.keep.contains(&peer);
+                match self.endpoint.get_quic_connection(&peer) {
+                    Ok(Some(conn)) => {
+                        self.add_connection(peer, conn, keep, method.clone()).await;
+                        tracing::info!(peer = %peer.to_hex(), method, "app relay direct probe succeeded");
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        tracing::debug!(peer = %peer.to_hex(), %err, "app relay direct probe missing connection");
+                        false
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(peer = %peer.to_hex(), %err, "app relay direct probe failed");
+                false
+            }
+            Err(_) => {
+                tracing::debug!(peer = %peer.to_hex(), "app relay direct probe timed out");
+                false
+            }
+        }
+    }
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {

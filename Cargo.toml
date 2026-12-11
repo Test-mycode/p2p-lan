@@ -3,6 +3,7 @@ members = [
     "crates/core",
     "crates/cli",
     "crates/desktop",
-    "crates/android",
 ]
+exclude = ["crates/android"]
 resolver = "2"
+

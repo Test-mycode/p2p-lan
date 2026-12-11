@@ -8,7 +8,10 @@ name = "p2p_lan"
 path = "src/lib.rs"
 
 [dependencies]
-ant-quic = "0.37"
+# saorsa-gossip 0.7.10 pins `=0.37.2`; keep the direct dependency on the
+# same release until upstream moves. Mixing 0.37/0.38 produces two incompatible
+# P2pEndpoint/PeerId types and breaks the build.
+ant-quic = "0.37.2"
 anyhow = "1"
 argon2 = "0.6"
 async-trait = "0.1"
@@ -26,7 +29,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
-tun-rs = { version = "2.8.20", features = ["async_tokio"] }
+tun-rs = { version = "2.8.21", features = ["async_tokio"] }
 
 [target.'cfg(windows)'.dependencies]
 netconfig-rs = "0.1"

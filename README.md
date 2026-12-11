@@ -2,7 +2,7 @@
 
 基于 [ant-quic](https://github.com/saorsa-labs/ant-quic) 和 [tun-rs](https://github.com/tun-rs/tun-rs) 的点对点虚拟局域网。
 
-每个节点既是 client 也是 server：通过已知节点加入，使用房间号和密码建立加密房间，自动或固定分配虚拟 IPv4，并通过 TUN 提供三层网络。支持 Windows / Linux，提供 CLI 和 egui GUI。
+每个节点既是 client 也是 server：通过已知节点加入，使用房间号和密码建立加密房间，自动或固定分配虚拟 IPv4，并通过 TUN 提供三层网络。支持 Windows / Linux，提供 CLI、egui 桌面 GUI 和原生 Compose Android 客户端。
 
 > 项目仍处于早期阶段。当前只实现 IPv4 房间 overlay；子网代理、端口转发、名称解析仍在设计阶段，详见 [docs/子网代理_端口转发_名称访问_可行性.md](docs/子网代理_端口转发_名称访问_可行性.md)。
 
@@ -19,12 +19,13 @@
 - **节点准入**：可选的 `--node-password`，在房间 PubSub/roster 之前完成节点认证。
 - **Windows 单文件**：Windows 版内嵌官方 Wintun DLL，首次运行时释放，无需额外安装。
 - **状态可观测**：`--status-json` 输出房间、成员、连接方式、树结构；GUI 实时展示。
+- **Web 管理后台**：CLI 可加 `--web-listen` 提供与桌面 GUI 类似的配置、启动/停止、成员操作、状态和实时日志页面，Bearer token 保护，默认建议只绑定 loopback。
 
 ## 架构
 
 ```mermaid
 flowchart TB
-    CLI[CLI / egui GUI] --> Core[Core runtime]
+    CLI[CLI / egui GUI / Web] --> Core[Core runtime]
     Core --> RM[RoomManager<br/>N rooms]
     RM --> PS[Room PubSub<br/>roster / IPAM]
     RM --> TREE[Control tree<br/>relay / failover]
@@ -71,7 +72,7 @@ Linux musl 单文件 CLI：
 cargo build --release --target x86_64-unknown-linux-musl -p p2p-lan-cli
 ```
 
-Android（自动 IPAM 两阶段启动，需要 Android SDK/NDK）：见 `crates/android/README.md`。
+Android（原生 Compose + 两阶段自动 IPAM，需要 Android SDK/NDK）：见 `crates/android/README.md`。
 
 ### 启动 CLI
 
@@ -119,12 +120,40 @@ Windows 需要以管理员身份启动。GUI 配置保存在：
 
 GUI 中填写房间、密码、known peer、子网、TUN 名称和自动/固定 IP；额外房间可以逐行编辑。
 
+### CLI Web 管理后台
+
+CLI 增加 `--web-listen` 后启动一个与桌面 GUI 类似的管理页面。只使用 Web 管理时，可以不填 `--room`/`--password`，直接在页面里配置并启动：
+
+```bash
+sudo ./target/release/p2p-lan \
+  --web-listen 127.0.0.1:8787 \
+  --web-token 'replace-with-token'
+```
+
+如果同时填写房间和密码，CLI 会先启动该节点；省略时 Web 页面以“未启动”状态等待配置。
+
+```bash
+sudo ./target/release/p2p-lan \
+  --room demo \
+  --password 'ChangeMe1!' \
+  --peer 192.0.2.10:4010 \
+  --web-listen 127.0.0.1:8787
+```
+
+启动时打印一次 Bearer token；页面首次打开需要填入。页面提供节点配置、启动/停止、成员连接/断开、状态和实时日志。默认只建议绑定 `127.0.0.1`，通过 SSH 隧道访问；如需绑定公网地址，请自行加 TLS/反向代理，因为内置服务只使用 HTTP。
+
+```text
+web admin: http://127.0.0.1:8787/ (Authorization: Bearer <token>)
+```
+
+Token 也可以通过 `--web-token` 显式指定。页面配置（房间、密码、known peer 等）保存在浏览器 `localStorage`，刷新页面后仍保留；Bearer token 只保存在 `sessionStorage`。含密码，仅建议在受信任的本机浏览器使用。
+
 ## 常用参数
 
 | 参数 | 说明 |
 |---|---|
-| `--room` | 房间号，必填 |
-| `--password` | 房间密码，8–64 字符，含大小写/数字/特殊字符 |
+| `--room` | 房间号；非 Web 模式必填，Web 模式可在页面填写 |
+| `--password` | 房间密码；非 Web 模式必填，8–64 字符，含大小写/数字/特殊字符 |
 | `--name` | 节点显示名，默认系统 hostname |
 | `--ip` | 固定虚拟 IP；省略则自动分配 |
 | `--subnet` | 房间虚拟子网，默认 `10.42.0.0/24` |
@@ -141,6 +170,8 @@ GUI 中填写房间、密码、known peer、子网、TUN 名称和自动/固定 
 | `--keepalive-secs` | 链路心跳周期，1–60 秒 |
 | `--status-json` | 输出状态 JSON 路径 |
 | `--rooms-file` | 多房间 JSON 文件；非空时覆盖单房间参数 |
+| `--web-listen` | 启用 Web 管理后台，例如 `127.0.0.1:8787` |
+| `--web-token` | Web 后台 Bearer token；省略时随机生成并打印 |
 
 ### 多房间 JSON
 
@@ -186,7 +217,7 @@ MTU 默认 1100，是为了给 IPv4/IPv6 和 MASQUE 外层留余量。只有在�
 crates/core/       核心库（TUN、房间、控制树、数据面）
 crates/cli/        CLI（二进制 p2p-lan）
 crates/desktop/    egui 桌面 GUI
-crates/android/    Android 自动 IPAM 客户端（两阶段 VpnService + egui）
+crates/android/    Android 原生 Compose 客户端（两阶段 VpnService + JNI）
 crates/core/assets 内嵌 Wintun DLL 等资源
 docs/              设计、部署和排障文档
 deploy/            systemd/服务示例（本地凭证文件不提交）

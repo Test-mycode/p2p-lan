@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P2P LAN 管理</title>
+<style>
+  :root { color-scheme: dark; --bg:#111418; --panel:#191e24; --line:#2b333d; --fg:#e8edf2; --muted:#8d99a6; --accent:#5aa9ff; --ok:#55d187; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
+  header { padding:12px 16px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  h1 { font-size:16px; margin:0; font-weight:600; }
+  main { padding:14px; display:grid; gap:12px; }
+  .workspace { display:grid; grid-template-columns: 390px minmax(0,1fr); gap:12px; align-items:start; }
+  @media (max-width: 980px) { .workspace { grid-template-columns: 1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
+  .panel h2 { font-size:13px; margin:0 0 10px; color:var(--muted); font-weight:500; }
+  .kv { display:grid; grid-template-columns: 92px 1fr; gap:5px 8px; font-size:13px; }
+  .kv .k { color:var(--muted); }
+  .kv .v { overflow-wrap:anywhere; }
+  .form { display:grid; grid-template-columns: 86px minmax(0,1fr); gap:7px 9px; align-items:center; }
+  .form label { color:var(--muted); font-size:13px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  input[type=text], input[type=password], input[type=number], textarea { width:100%; background:#0f1317; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; }
+  textarea { min-height:46px; resize:vertical; }
+  input:disabled, textarea:disabled { opacity:.65; }
+  input[type=checkbox] { accent-color:var(--accent); }
+  button { background:#25303b; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; cursor:pointer; font:inherit; }
+  button:hover:enabled { border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  button.primary { background:#173a5e; border-color:#2e5f8f; }
+  button.danger { background:#482125; border-color:#71343a; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  .muted { color:var(--muted); }
+  .ok { color:var(--ok); }
+  .bad { color:var(--bad); }
+  code { color:#b7c7d8; }
+  .log { height: 260px; overflow:auto; background:#0f1317; border:1px solid var(--line); border-radius:6px; padding:8px; font:12px/1.4 ui-monospace, monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #msg { min-height:1.3em; color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>P2P LAN 管理</h1>
+  <span class="muted" id="summary">读取中…</span>
+</header>
+<main>
+  <section class="panel">
+    <div class="row">
+      <input id="token" type="password" placeholder="Bearer token（启动 CLI 时打印）" style="min-width:260px">
+      <button class="primary" id="save">保存 token</button>
+      <button id="reconnect">重连</button>
+      <span id="msg"></span>
+    </div>
+  </section>
+  <div class="workspace">
+    <section class="panel">
+      <h2>节点配置</h2>
+      <div class="form" id="form">
+        <label>房间</label><input type="text" id="room" placeholder="房间号">
+        <label>节点名称</label><input type="text" id="nodeName" placeholder="默认 hostname">
+        <label>密码</label><input type="password" id="password" placeholder="8–64 位，含大写/小写/数字/特殊字符">
+        <label>已知节点</label><textarea id="known" placeholder="每行一个 host:port，也可用逗号/空格分隔"></textarea>
+        <label>节点密码</label><input type="password" id="nodePassword" placeholder="公网节点要求准入时填写">
+        <label>advertise</label><input type="text" id="advertise" placeholder="仅真实 UDP 端口转发时填写">
+        <label>relay 节点</label><input type="text" id="relayNodes" placeholder="host:port，可选">
+        <label>监听</label><input type="text" id="listen" value="0.0.0.0:9000">
+        <label>虚拟 IP</label><input type="text" id="localIp" placeholder="留空=自动 IPAM">
+        <label>子网</label><input type="text" id="subnet" value="10.42.0.0/24">
+        <label>MTU</label><input type="number" id="mtu" value="1100" min="576" max="1400">
+        <label>链路心跳</label><input type="number" id="keepalive" value="5" min="1" max="60">
+        <label>身份</label><div class="row"><label><input type="checkbox" id="treeRoot"> 打洞协调候选</label><label><input type="checkbox" id="relayOnly"> 纯中继（无 TUN）</label></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="start">启动</button>
+        <button class="danger" id="stop">停止</button>
+      </div>
+      <div class="muted" style="margin-top:8px;font-size:12px">配置自动保存在本机 localStorage（含密码）；Bearer token 不保存。</div>
+    </section>
+    <section class="panel">
+      <h2 id="peers-title">成员</h2>
+      <table>
+        <thead>
+          <tr><th>节点</th><th>虚拟 IP</th><th>状态</th><th>路径</th><th>地址</th><th></th></tr>
+        </thead>
+        <tbody id="peers"><tr><td colspan="6" class="muted">等待状态…</td></tr></tbody>
+      </table>
+    </section>
+  </div>
+  <section class="panel">
+    <h2>日志</h2>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { token: sessionStorage.getItem("p2pToken") || "", lastLogs: "", running: false };
+const configIds = ["room", "nodeName", "password", "known", "nodePassword", "advertise", "relayNodes", "listen", "localIp", "subnet", "mtu", "keepalive", "treeRoot", "relayOnly"];
+const CONFIG_KEY = "p2pLanConfig.v1";
+$("token").value = state.token;
+
+function loadConfig() {
+  try {
+    const raw = localStorage.getItem(CONFIG_KEY);
+    if (!raw) return;
+    const config = JSON.parse(raw);
+    for (const id of configIds) {
+      if (!(id in config)) continue;
+      const el = $(id);
+      if (id === "treeRoot" || id === "relayOnly") el.checked = !!config[id];
+      else el.value = config[id] ?? "";
+    }
+  } catch (_) {}
+}
+function saveConfig() {
+  try {
+    const config = {};
+    for (const id of configIds) {
+      const el = $(id);
+      config[id] = id === "treeRoot" || id === "relayOnly" ? el.checked : el.value;
+    }
+    localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
+  } catch (_) {}
+}
+loadConfig();
+for (const id of configIds) {
+  const el = $(id);
+  el.addEventListener("input", saveConfig);
+  el.addEventListener("change", saveConfig);
+}
+$("token").addEventListener("keydown", e => { if (e.key === "Enter") saveToken(); });
+
+function setMsg(text, bad = false) {
+  $("msg").textContent = text || "";
+  $("msg").className = bad ? "bad" : "muted";
+}
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function saveToken() {
+  state.token = $("token").value.trim();
+  sessionStorage.setItem("p2pToken", state.token);
+  refresh(); refreshLogs();
+}
+async function api(path, options = {}) {
+  if (!state.token) throw new Error("缺少 token");
+  const headers = { "Authorization": "Bearer " + state.token, ...(options.headers || {}) };
+  if (options.body) headers["Content-Type"] = "application/json";
+  const r = await fetch(path, { ...options, headers });
+  if (r.status === 401) throw new Error("token 无效");
+  const text = await r.text();
+  if (!r.ok) throw new Error(text || r.statusText);
+  return text;
+}
+function splitEndpoints(value) {
+  return value.split(/[\s,;]+/).map(v => v.trim()).filter(Boolean);
+}
+function configPayload() {
+  const n = (id, fallback) => {
+    const v = parseInt($(id).value, 10);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const text = (id) => $(id).value.trim();
+  const opt = (id) => text(id) === "" ? null : text(id);
+  return JSON.stringify({
+    room: text("room"),
+    node_name: text("nodeName"),
+    password: $("password").value,
+    known: splitEndpoints($("known").value),
+    node_password: opt("nodePassword"),
+    advertise: opt("advertise"),
+    relay_nodes: splitEndpoints($("relayNodes").value),
+    listen: text("listen") || null,
+    tree_root: $("treeRoot").checked,
+    relay_only: $("relayOnly").checked,
+    local_ip: opt("localIp"),
+    subnet: text("subnet") || "10.42.0.0/24",
+    mtu: n("mtu", 1100),
+    keepalive_secs: n("keepalive", 5),
+  });
+}
+function setFormEnabled(enabled) {
+  for (const id of configIds) $(id).disabled = !enabled;
+  $("start").disabled = !enabled;
+  $("stop").disabled = enabled;
+}
+function method(m) { return m && m !== "null" ? m : "-"; }
+function render(s) {
+  state.running = !!s.running;
+  const room = (s.rooms && s.rooms[0]) || null;
+  const members = (room && room.members) || s.members || [];
+  const assigned = (room && room.assigned) || s.assigned || "-";
+  const roomName = room ? room.room : "-";
+  $("summary").textContent = `状态: ${s.phase || "Idle"} · 本机 IP: ${assigned} · 连接数: ${s.connections || 0}`;
+  $("peers-title").textContent = `成员 (${members.length})`;
+  if (!roomName || roomName === "-") { /* keep user's room field */ } else if (!$("room").value) { $("room").value = roomName; saveConfig(); }
+  $("room").placeholder = roomName && roomName !== "-" ? `当前: ${roomName}` : "房间号";
+  setFormEnabled(!state.running);
+  if (!members.length) {
+    $("peers").innerHTML = '<tr><td colspan="6" class="muted">暂无成员</td></tr>';
+    return;
+  }
+  $("peers").innerHTML = members.map(p => {
+    const st = p.connected ? '<span class="ok">已连接</span>' : (p.dialing ? '<span class="muted">连接中</span>' : '<span class="muted">未连接</span>');
+    const action = p.connected && !p.kept
+      ? `<button data-peer="${esc(p.peer)}" data-action="disconnect">断开</button>`
+      : (p.kept ? '<span class="muted">保持</span>' : `<button data-peer="${esc(p.peer)}" data-action="connect">连接</button>`);
+    const tags = [method(p.method), p.relayed ? "relay" : "", p.tree_routed ? "tree" : ""].filter(Boolean).join(" ");
+    return `<tr>
+      <td><div>${esc(p.name || "-")}</div><code>${esc(p.peer.slice(0,16))}</code></td>
+      <td>${esc(p.ip || "-")}</td>
+      <td>${st}</td>
+      <td>${esc(tags || "-")}</td>
+      <td><div class="muted">${esc((p.addrs || []).join("  "))}</div></td>
+      <td>${action}</td>
+    </tr>`;
+  }).join("");
+  $("peers").querySelectorAll("button[data-peer]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      try {
+        btn.disabled = true;
+        await api(`/api/peers/${encodeURIComponent(btn.dataset.peer)}/${btn.dataset.action}`, { method: "POST" });
+        setMsg(btn.dataset.action === "connect" ? "已请求连接" : "已请求断开");
+        await refresh();
+      } catch (e) { setMsg(e.message, true); }
+      finally { btn.disabled = false; }
+    });
+  });
+}
+async function refresh() {
+  try { render(JSON.parse(await api("/api/status"))); setMsg(""); }
+  catch (e) { if (String(e.message).includes("token")) $("summary").textContent = "需要 token"; else setMsg(e.message, true); }
+}
+async function refreshLogs() {
+  try {
+    const lines = JSON.parse(await api("/api/logs"));
+    const text = lines.join("\n");
+    if (text !== state.lastLogs) {
+      state.lastLogs = text;
+      const el = $("log");
+      const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+      el.textContent = text || "（暂无日志）";
+      if (atBottom) el.scrollTop = el.scrollHeight;
+    }
+  } catch (_) {}
+}
+$("save").addEventListener("click", saveToken);
+$("start").addEventListener("click", async () => {
+  try {
+    setMsg("启动中…");
+    await api("/api/start", { method: "POST", body: configPayload() });
+    setMsg("已启动");
+    await refresh();
+  } catch (e) { setMsg(e.message, true); }
+});
+$("stop").addEventListener("click", async () => {
+  try {
+    await api("/api/stop", { method: "POST" });
+    setMsg("已停止");
+    await refresh();
+  } catch (e) { setMsg(e.message, true); }
+});
+$("reconnect").addEventListener("click", async () => {
+  try { await api("/api/reconnect", { method: "POST" }); setMsg("已请求重连"); }
+  catch (e) { setMsg(e.message, true); }
+});
+refresh(); refreshLogs();
+setInterval(refresh, 2000);
+setInterval(refreshLogs, 1500);
+</script>
+</body>
+</html>

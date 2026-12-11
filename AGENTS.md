@@ -59,7 +59,7 @@ crates/core/        核心库
   assets/                内嵌 Wintun DLL 等静态资源
 crates/cli/          CLI（二进制 p2p-lan）
 crates/desktop/      egui 桌面 GUI
-crates/android/      Android 自动 IPAM 客户端（两阶段 VpnService + egui）
+crates/android/      Android 原生 Compose 客户端（两阶段 VpnService + JNI）
 docs/                设计、排障、部署文档
 deploy/              systemd 示例；本地 env/exe 不提交
 ```

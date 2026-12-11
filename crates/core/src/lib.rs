@@ -1,6 +1,7 @@
 //! p2p-lan core library shared by the CLI and the egui GUI.
 
 mod addrs;
+mod app_relay;
 mod command;
 mod config;
 mod identity;

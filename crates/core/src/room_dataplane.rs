@@ -1,5 +1,6 @@
 //! Per-room TUN and outbound path over the shared ConnectionRegistry.
 
+use crate::app_relay;
 use crate::command::{CoreCommand, parse_peer_hex};
 use crate::config::RoomSpec;
 use crate::netcfg;
@@ -13,7 +14,8 @@ use crate::tree::TreeState;
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use smallvec::SmallVec;
-use std::net::Ipv4Addr;
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
@@ -41,6 +43,26 @@ pub(crate) struct RoomHandle {
 }
 
 impl RoomHandle {
+    pub(crate) fn room_tag(&self) -> crate::app_relay::RoomTag {
+        self.plane.room_tag()
+    }
+
+    pub(crate) fn local_ip(&self) -> Ipv4Addr {
+        self.assigned
+    }
+
+    pub(crate) async fn is_relay_peer(&self, peer: ant_quic::PeerId) -> bool {
+        self.plane.is_relay_peer(peer).await
+    }
+
+    pub(crate) async fn forward_relay(
+        &self,
+        target: ant_quic::PeerId,
+        envelope: Bytes,
+    ) -> bool {
+        self.plane.forward_relay(target, envelope).await
+    }
+
     pub async fn attach_tun(&self) -> Result<()> {
         if self.spec.relay_only {
             bail!("relay-only room cannot attach a TUN");
@@ -114,14 +136,140 @@ fn clear_pending_tun() {
 
 struct RoomDataPlane {
     room: String,
+    room_id: [u8; 32],
     roster: Arc<Mutex<Roster>>,
     registry: Arc<ConnectionRegistry>,
     tree: Arc<Mutex<TreeState>>,
     relay_dir: Arc<Mutex<RelayDirectory>>,
+    direct_probes: Arc<Mutex<HashSet<ant_quic::PeerId>>>,
+    app_relayed: Arc<Mutex<HashSet<ant_quic::PeerId>>>,
     local_ip: Ipv4Addr,
 }
 
 impl RoomDataPlane {
+    pub(crate) fn room_tag(&self) -> app_relay::RoomTag {
+        app_relay::room_tag(&self.room_id)
+    }
+
+    /// Pick the connected tree parent/root as the one-hop app relay.
+    async fn app_relay_peer(&self, target: ant_quic::PeerId) -> Option<ant_quic::PeerId> {
+        let mut candidates = Vec::new();
+        {
+            let tree = self.tree.lock().await;
+            if let Some(root) = tree.root {
+                candidates.push(root);
+            }
+            if let Some(parent) = tree.parent {
+                candidates.push(parent);
+            }
+        }
+        let self_peer = self.registry.endpoint.peer_id().0;
+        for candidate in candidates {
+            if candidate == target.0 || candidate == self_peer {
+                continue;
+            }
+            let relay = ant_quic::PeerId(candidate);
+            if self.registry.is_connected(&relay).await {
+                return Some(relay);
+            }
+        }
+        None
+    }
+
+    /// Whether `peer` is the tree parent/root, i.e. an app-relay hop allowed
+    /// to deliver an envelope whose raw source IP belongs to another member.
+    pub(crate) async fn is_relay_peer(&self, peer: ant_quic::PeerId) -> bool {
+        let tree = self.tree.lock().await;
+        tree.parent == Some(peer.0) || tree.root == Some(peer.0)
+    }
+
+    /// Forward an already-encoded relay envelope to the target peer. Prefer a
+    /// direct transport, otherwise dial the target (Direct/HolePunch/MASQUE)
+    /// and queue the envelope. This is what lets a public relay node reach a
+    /// target that is not already a direct peer.
+    pub(crate) async fn forward_relay(
+        &self,
+        target: ant_quic::PeerId,
+        envelope: Bytes,
+    ) -> bool {
+        if self
+            .registry
+            .try_send_connected(target, envelope.clone())
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        let addrs = self
+            .roster
+            .lock()
+            .await
+            .get(&target)
+            .map(|member| member.addrs.clone())
+            .unwrap_or_default();
+        if addrs.is_empty() {
+            return false;
+        }
+        let (coordinator, relays) = self.dial_context(target, &addrs).await;
+        self.registry
+            .send_or_dial(target, &addrs, coordinator, &relays, envelope)
+            .await
+    }
+
+    /// Schedule at most one periodic direct/hole-punch probe for a non-known
+    /// peer currently reached through the application-level relay.
+    async fn schedule_direct_probe(
+        self: &Arc<Self>,
+        peer: ant_quic::PeerId,
+        addrs: Vec<SocketAddr>,
+        coordinator: Option<SocketAddr>,
+    ) {
+        if !self.direct_probes.lock().await.insert(peer) {
+            return;
+        }
+        tracing::debug!(peer = %peer.to_hex(), "app relay direct probe scheduled");
+        let plane = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut delay = Duration::from_secs(5);
+            loop {
+                tokio::time::sleep(delay).await;
+                if plane.registry.is_connected(&peer).await {
+                    break;
+                }
+                if plane.roster.lock().await.get(&peer).is_none() {
+                    break;
+                }
+                tracing::debug!(peer = %peer.to_hex(), "app relay direct probe attempt");
+                let _ = plane
+                    .registry
+                    .try_direct_probe(peer, &addrs, coordinator)
+                    .await;
+                if plane.registry.is_connected(&peer).await {
+                    tracing::info!(peer = %peer.to_hex(), "app relay switched to direct");
+                    break;
+                }
+                delay = Duration::from_secs(30);
+            }
+            plane.direct_probes.lock().await.remove(&peer);
+        });
+    }
+
+    /// Target addresses that are not relay-allocation addresses on a
+    /// configured relay endpoint. Direct probes must not treat a relayed
+    /// allocation port as a successful direct path.
+    fn direct_probe_addrs(&self, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+        let relays = self.registry.configured_relays();
+        addrs
+            .iter()
+            .copied()
+            .filter(|addr| {
+                !relays
+                    .iter()
+                    .any(|relay| relay.ip() == addr.ip() && relay.port() != addr.port())
+            })
+            .collect()
+    }
+
     /// Meeting relay and hole-punch coordinator for a target peer.
     async fn dial_context(
         &self,
@@ -189,10 +337,37 @@ impl RoomDataPlane {
         // Connected fast path: do not build relay candidates or sort them for
         // a packet that merely rides an existing QUIC connection.
         let packet = match self.registry.try_send_connected(peer, packet).await {
-            Ok(()) => return,
+            Ok(()) => {
+                self.app_relayed.lock().await.remove(&peer);
+                return;
+            }
             Err(packet) => packet,
         };
         let (coordinator, relays) = self.dial_context(peer, &addrs).await;
+        // App relay is also valid for pinned/kept peers. Pinning controls
+        // whether we keep retrying a direct path; it must not disable the
+        // only working path on CGNAT/mobile networks.
+        if let Some(relay) = self.app_relay_peer(peer).await {
+            let envelope = app_relay::encode(self.room_tag(), &packet);
+            if self.registry.try_send_connected(relay, envelope).await.is_ok() {
+                self.app_relayed.lock().await.insert(peer);
+                tracing::debug!(
+                    %dst,
+                    %peer,
+                    relay = %relay.to_hex(),
+                    bytes = packet.len(),
+                    room = %self.room,
+                    "room outbound packet via app relay"
+                );
+                self.schedule_direct_probe(
+                    peer,
+                    self.direct_probe_addrs(&addrs),
+                    coordinator,
+                )
+                .await;
+                return;
+            }
+        }
         tracing::debug!(
             %dst,
             %peer,
@@ -229,10 +404,13 @@ pub(crate) async fn start(
     let tun_slot: Arc<Mutex<Option<Arc<Tun>>>> = Arc::new(Mutex::new(None));
     let plane = Arc::new(RoomDataPlane {
         room: spec.room.clone(),
+        room_id: ctx.room,
         roster: Arc::clone(&roster),
         registry: Arc::clone(&registry),
         tree: Arc::clone(&tree),
         relay_dir: Arc::clone(&relay_dir),
+        direct_probes: Arc::new(Mutex::new(HashSet::new())),
+        app_relayed: Arc::new(Mutex::new(HashSet::new())),
         local_ip: assigned,
     });
 
@@ -299,6 +477,7 @@ pub(crate) async fn start(
         let room = spec.room.clone();
         let tun_slot = Arc::clone(&tun_slot);
         let tree_status = Arc::clone(&tree);
+        let app_relayed = Arc::clone(&plane.app_relayed);
         let self_peer = ctx.self_peer.0;
         let room_id_hex = crate::protocol::room_hex(&ctx.room);
         let task = tokio::spawn(async move {
@@ -310,12 +489,14 @@ pub(crate) async fn start(
                 let dialing = registry.dialing_peers().await;
                 let members = roster.lock().await.members();
                 let tree = tree_status.lock().await;
+                let app_relayed_peers = app_relayed.lock().await.clone();
                 let member_status: Vec<MemberStatus> = members
                     .iter()
                     .map(|m| {
                         let peer = m.peer_id();
                         let method = methods.get(&peer);
-                        let connected = method.is_some();
+                        let app_relayed = method.is_none() && app_relayed_peers.contains(&peer);
+                        let connected = method.is_some() || app_relayed;
                         let tree_routed = !connected
                             && peer.0 != self_peer
                             && tree.route_next_hop(self_peer, peer.0).is_some();
@@ -326,11 +507,14 @@ pub(crate) async fn start(
                             addrs: m.addrs.iter().map(|a| a.to_string()).collect(),
                             connected,
                             // A control-tree route is not an actual relay path.
-                            relayed: method.is_some_and(|method| is_relay_method(method)),
+                            relayed: method.is_some_and(|method| is_relay_method(method))
+                                || app_relayed,
                             tree_routed,
                             dialing: dialing.contains(&peer),
                             kept: kept.contains(&peer),
-                            method: method.cloned(),
+                            method: method
+                                .cloned()
+                                .or_else(|| app_relayed.then(|| "AppRelay".to_owned())),
                         }
                     })
                     .collect();

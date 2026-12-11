@@ -82,7 +82,8 @@ impl LocalAddrs {
     }
 
     /// Dialable hints in priority order:
-    /// observed global -> explicit advertise -> derived local -> observed local.
+    /// observed global -> explicit advertise -> derived local -> physical ->
+    /// observed local.
     pub fn candidates(&self) -> Vec<SocketAddr> {
         let mut out = Vec::new();
         for addr in &self.observed {

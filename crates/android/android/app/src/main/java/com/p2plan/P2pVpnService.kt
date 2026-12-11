@@ -83,7 +83,7 @@ class P2pVpnService : VpnService() {
             )
         }
         val launch = packageManager.getLaunchIntentForPackage(packageName)
-            ?: Intent(this, android.app.NativeActivity::class.java)
+            ?: Intent(this, MainActivity::class.java)
         val pending = PendingIntent.getActivity(
             this,
             0,

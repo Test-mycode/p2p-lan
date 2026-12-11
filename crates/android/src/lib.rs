@@ -1,9 +1,8 @@
 //! Android integration crate.
 //!
-//! The platform-independent networking core lives in `p2p-lan`. Android joins
-//! the room first with `RoomSpec::defer_tun`, reads the automatically assigned
-//! IP from status, establishes VpnService, then attaches the TUN fd to the
-//! already-running room.
+//! Native Compose UI calls the JNI functions below. The control plane joins
+//! the room first with `RoomSpec::defer_tun`, Kotlin establishes VpnService
+//! from the assigned IP, then `attachTun` hands the fd to the running core.
 
 pub use p2p_lan as core;
 pub use p2p_lan::{
@@ -12,16 +11,23 @@ pub use p2p_lan::{
 };
 
 #[cfg(target_os = "android")]
-mod platform;
-#[cfg(target_os = "android")]
-mod ui;
-
-#[cfg(target_os = "android")]
 use std::collections::VecDeque;
 #[cfg(target_os = "android")]
-use std::sync::{LazyLock, Mutex};
+use std::net::Ipv4Addr;
+#[cfg(target_os = "android")]
+use std::path::PathBuf;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "android")]
+use std::sync::{LazyLock, Mutex, Once};
 #[cfg(target_os = "android")]
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "android")]
+use jni::objects::{JObject, JString};
+#[cfg(target_os = "android")]
+use jni::sys::jstring;
+#[cfg(target_os = "android")]
+use serde::Deserialize;
 #[cfg(target_os = "android")]
 use tracing::Subscriber;
 #[cfg(target_os = "android")]
@@ -37,6 +43,15 @@ const LOG_LIMIT: usize = 1000;
 #[cfg(target_os = "android")]
 static LOG_BUFFER: LazyLock<Mutex<VecDeque<String>>> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(LOG_LIMIT)));
+
+#[cfg(target_os = "android")]
+static CORE: LazyLock<Mutex<Option<CoreHandle>>> = LazyLock::new(|| Mutex::new(None));
+
+#[cfg(target_os = "android")]
+static LOG_INIT: Once = Once::new();
+
+#[cfg(target_os = "android")]
+static LOGCAT_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
 fn log_buffer() -> &'static Mutex<VecDeque<String>> {
@@ -108,6 +123,47 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 }
 
 #[cfg(target_os = "android")]
+mod logcat {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+
+    pub fn enabled() -> bool {
+        let Ok(name) = CString::new("debug.p2plan.logcat") else {
+            return false;
+        };
+        let mut value = [0 as c_char; 92];
+        let len = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+        if len <= 0 {
+            return false;
+        }
+        let value = unsafe { CStr::from_ptr(value.as_ptr()) };
+        value.to_string_lossy().trim() == "1"
+    }
+
+    pub fn write(tag: &str, text: &str) {
+        let Ok(tag) = CString::new(tag) else {
+            return;
+        };
+        let Ok(text) = CString::new(text) else {
+            return;
+        };
+        // ANDROID_LOG_INFO
+        unsafe {
+            let _ = __android_log_write(4, tag.as_ptr(), text.as_ptr());
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 struct LogBufferLayer;
 
 #[cfg(target_os = "android")]
@@ -129,6 +185,9 @@ where
             event.metadata().target(),
             visitor.fields
         );
+        if LOGCAT_ENABLED.load(Ordering::Relaxed) {
+            logcat::write("p2p-lan", &line);
+        }
         if let Ok(mut logs) = log_buffer().lock() {
             if logs.len() >= LOG_LIMIT {
                 logs.pop_front();
@@ -138,64 +197,348 @@ where
     }
 }
 
-/// Start the control plane first. The primary room must use `defer_tun`.
 #[cfg(target_os = "android")]
-pub fn start(config: CoreConfig) -> anyhow::Result<CoreHandle> {
-    spawn_core(config)
+fn init_logging() {
+    LOG_INIT.call_once(|| {
+        let logcat_enabled = logcat::enabled();
+        LOGCAT_ENABLED.store(logcat_enabled, Ordering::Relaxed);
+        let default_filter = if cfg!(debug_assertions) {
+            "p2p_lan=debug,saorsa_gossip_transport=warn,saorsa_gossip_membership=warn,saorsa_gossip_pubsub=warn,ant_quic=warn,ant_quic::silent_drop=off"
+        } else {
+            "p2p_lan=info,saorsa_gossip_transport=warn,saorsa_gossip_membership=warn,saorsa_gossip_pubsub=warn,ant_quic=warn,ant_quic::silent_drop=off"
+        };
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
+        use tracing_subscriber::prelude::*;
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .finish()
+            .with(LogBufferLayer)
+            .try_init();
+    });
 }
 
-/// Install the VpnService fd and ask the running core to attach its TUN.
 #[cfg(target_os = "android")]
-pub fn attach_tun(handle: &CoreHandle, room: &str, password: &str, fd: i32) -> anyhow::Result<()> {
-    p2p_lan::install_android_tun_fd(fd)?;
-    let room_id = p2p_lan::room_id(room, password);
-    if let Err(err) = handle.attach_tun(room_id) {
-        p2p_lan::clear_android_tun_fd();
-        return Err(err);
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StartRequest {
+    room: String,
+    password: String,
+    node_name: String,
+    known: Vec<String>,
+    node_password: Option<String>,
+    advertise: Option<String>,
+    relay_nodes: Vec<String>,
+    tree_root: bool,
+    keepalive_secs: u64,
+    local_ip: Option<String>,
+    subnet: String,
+    mtu: u16,
+}
+
+#[cfg(target_os = "android")]
+impl StartRequest {
+    fn into_config(self) -> anyhow::Result<CoreConfig> {
+        let room = self.room.trim().to_owned();
+        let peers = resolve_endpoints(&self.known)?;
+        let relay_nodes = resolve_endpoints(&self.relay_nodes)?;
+        let local_ip = match self
+            .local_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => Some(
+                value
+                    .parse::<Ipv4Addr>()
+                    .map_err(|err| anyhow::anyhow!("本机虚拟 IP 无效: {value}: {err}"))?,
+            ),
+            None => None,
+        };
+        let subnet = if self.subnet.trim().is_empty() {
+            "10.42.0.0/24".to_owned()
+        } else {
+            self.subnet.trim().to_owned()
+        };
+        let mtu = if self.mtu == 0 { DEFAULT_MTU } else { self.mtu };
+        let node_name = if self.node_name.trim().is_empty() {
+            default_node_name()
+        } else {
+            self.node_name.trim().to_owned()
+        };
+        let advertise = match self
+            .advertise
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => Some(
+                value
+                    .parse()
+                    .map_err(|err| anyhow::anyhow!("advertise 地址无效: {value}: {err}"))?,
+            ),
+            None => None,
+        };
+        let node_password = self
+            .node_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let spec = RoomSpec {
+            room: room.clone(),
+            password: self.password.clone(),
+            ip: local_ip,
+            subnet: subnet.clone(),
+            tun_name: "android".to_owned(),
+            mtu,
+            tree_root: self.tree_root,
+            max_tree_children: 8,
+            observer_parents: 1,
+            relay_only: false,
+            defer_tun: true,
+        };
+        let config = CoreConfig {
+            room,
+            password: self.password,
+            node_name,
+            ip: local_ip,
+            peers,
+            advertise,
+            node_password,
+            relay_nodes,
+            keepalive_secs: if self.keepalive_secs == 0 {
+                5
+            } else {
+                self.keepalive_secs
+            },
+            tree_root: self.tree_root,
+            tun_name: "android".to_owned(),
+            mtu,
+            subnet,
+            rooms: vec![spec],
+            ..Default::default()
+        };
+        config.validate()?;
+        Ok(config)
     }
-    Ok(())
 }
 
-/// Drop a pending TUN fd that was never adopted by the core.
 #[cfg(target_os = "android")]
-pub fn clear_tun_fd() {
-    p2p_lan::clear_android_tun_fd();
+fn jstring_to_string(env: &mut jni::JNIEnv, value: &JString) -> anyhow::Result<String> {
+    Ok(env
+        .get_string(value)
+        .map_err(|err| anyhow::anyhow!("decode JNI string: {err}"))?
+        .into())
+}
+
+#[cfg(target_os = "android")]
+fn string_result(env: &mut jni::JNIEnv, value: String) -> jstring {
+    env.new_string(value)
+        .map(|string| string.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(target_os = "android")]
+fn stop_core_locked(core: &mut Option<CoreHandle>) {
+    if let Some(mut core) = core.take() {
+        core.stop();
+    }
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(
-            "p2p_lan=info,saorsa_gossip_transport=warn,saorsa_gossip_membership=warn,saorsa_gossip_pubsub=warn,ant_quic=warn,ant_quic::silent_drop=off",
-        )
+pub extern "system" fn Java_com_p2plan_NativeBridge_setDataDir(
+    mut env: jni::JNIEnv,
+    _this: JObject,
+    path: JString,
+) -> jstring {
+    init_logging();
+    let result = jstring_to_string(&mut env, &path).map(|path| {
+        p2p_lan::set_data_dir(PathBuf::from(path));
     });
-    use tracing_subscriber::prelude::*;
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .finish()
-        .with(LogBufferLayer)
-        .try_init();
-    let data_base = app.internal_data_path();
-    if let Some(dir) = &data_base {
-        p2p_lan::set_data_dir(dir.clone());
+    match result {
+        Ok(()) => string_result(&mut env, String::new()),
+        Err(err) => string_result(&mut env, format!("{err:#}")),
     }
-    let config_path = data_base
-        .as_ref()
-        .map(|dir| dir.join("p2p-lan").join("android-ui.json"));
-    let bridge = platform::VpnBridge::new(&app).map_err(|err| {
-        tracing::error!(%err, "initialize Android JNI bridge failed");
-        err
-    });
-    let options = eframe::NativeOptions {
-        android_app: Some(app),
-        ..Default::default()
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_p2plan_NativeBridge_start(
+    mut env: jni::JNIEnv,
+    _this: JObject,
+    config_json: JString,
+) -> jstring {
+    init_logging();
+    let text = match jstring_to_string(&mut env, &config_json) {
+        Ok(text) => text,
+        Err(err) => return string_result(&mut env, format!("{err:#}")),
     };
-    if let Err(err) = eframe::run_native(
-        "P2P LAN",
-        options,
-        Box::new(move |cc| Ok(Box::new(ui::AndroidAppUi::new(cc, bridge, config_path)))),
-    ) {
-        tracing::error!(%err, "eframe exited with error");
+    let request: StartRequest = match serde_json::from_str(&text) {
+        Ok(request) => request,
+        Err(err) => return string_result(&mut env, format!("启动参数 JSON 无效: {err}")),
+    };
+    let config = match request.into_config() {
+        Ok(config) => config,
+        Err(err) => return string_result(&mut env, format!("{err:#}")),
+    };
+    let mut guard = match CORE.lock() {
+        Ok(guard) => guard,
+        Err(_) => return string_result(&mut env, "核心锁已损坏".to_owned()),
+    };
+    if guard.as_ref().is_some_and(CoreHandle::is_running) {
+        return string_result(&mut env, "核心已在运行".to_owned());
+    }
+    stop_core_locked(&mut guard);
+    match spawn_core(config) {
+        Ok(core) => {
+            *guard = Some(core);
+            string_result(&mut env, String::new())
+        }
+        Err(err) => string_result(&mut env, format!("启动核心失败: {err:#}")),
+    }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_p2plan_NativeBridge_stop(
+    mut env: jni::JNIEnv,
+    _this: JObject,
+) -> jstring {
+    let result = match CORE.lock() {
+        Ok(mut guard) => {
+            stop_core_locked(&mut guard);
+            p2p_lan::clear_android_tun_fd();
+            String::new()
+        }
+        Err(_) => "核心锁已损坏".to_owned(),
+    };
+    string_result(&mut env, result)
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_p2plan_NativeBridge_status(
+    mut env: jni::JNIEnv,
+    _this: JObject,
+) -> jstring {
+    let value = match CORE.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(core) => match core.status.read() {
+                Ok(status) => {
+                    let mut value = serde_json::to_value(&*status).unwrap_or_default();
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("running".to_owned(), serde_json::Value::Bool(true));
+                    }
+                    value
+                }
+                Err(_) => serde_json::json!({"running": false, "last_error": "状态锁已损坏"}),
+            },
+            None => serde_json::json!({"running": false}),
+        },
+        Err(_) => serde_json::json!({"running": false, "last_error": "核心锁已损坏"}),
+    };
+    string_result(&mut env, serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned()))
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_p2plan_NativeBridge_logs(
+    mut env: jni::JNIEnv,
+    _this: JObject,
+) -> jstring {
+    let value = serde_json::to_string(&log_lines()).unwrap_or_else(|_| "[]".to_owned());
+    string_result(&mut env, value)
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_p2plan_NativeBridge_clearLogs(
+    _mut_env: jni::JNIEnv,
+    _this: JObject,
+) {
+    clear_logs();
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_p2plan_NativeBridge_connect(
+    mut env: jni::JNIEnv,
+    _this: JObject,
+    peer: JString,
+) -> jstring {
+    let result = match jstring_to_string(&mut env, &peer) {
+        Ok(peer) => match CORE.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(core) => {
+                    core.connect_peer(&peer);
+                    String::new()
+                }
+                None => "核心未启动".to_owned(),
+            },
+            Err(_) => "核心锁已损坏".to_owned(),
+        },
+        Err(err) => format!("{err:#}"),
+    };
+    string_result(&mut env, result)
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_p2plan_NativeBridge_disconnect(
+    mut env: jni::JNIEnv,
+    _this: JObject,
+    peer: JString,
+) -> jstring {
+    let result = match jstring_to_string(&mut env, &peer) {
+        Ok(peer) => match CORE.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(core) => {
+                    core.disconnect_peer(&peer);
+                    String::new()
+                }
+                None => "核心未启动".to_owned(),
+            },
+            Err(_) => "核心锁已损坏".to_owned(),
+        },
+        Err(err) => format!("{err:#}"),
+    };
+    string_result(&mut env, result)
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_p2plan_NativeBridge_attachTun(
+    mut env: jni::JNIEnv,
+    _this: JObject,
+    fd: jni::sys::jint,
+    room: JString,
+    password: JString,
+) -> jstring {
+    let result = (|| -> anyhow::Result<()> {
+        let room = jstring_to_string(&mut env, &room)?;
+        let password = jstring_to_string(&mut env, &password)?;
+        if fd < 0 {
+            anyhow::bail!("VPN fd 无效: {fd}");
+        }
+        p2p_lan::install_android_tun_fd(fd)?;
+        let guard = CORE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("核心锁已损坏"))?;
+        let Some(core) = guard.as_ref() else {
+            p2p_lan::clear_android_tun_fd();
+            anyhow::bail!("核心未启动");
+        };
+        let room_id = p2p_lan::room_id(&room, &password);
+        if let Err(err) = core.attach_tun(room_id) {
+            p2p_lan::clear_android_tun_fd();
+            return Err(err);
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => string_result(&mut env, String::new()),
+        Err(err) => string_result(&mut env, format!("附加 TUN 失败: {err:#}")),
     }
 }

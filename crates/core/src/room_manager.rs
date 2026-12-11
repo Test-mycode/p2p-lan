@@ -1,6 +1,7 @@
 //! Multi-room lifecycle and the shared datagram dispatcher.
 
 use crate::addrs::LocalAddrs;
+use crate::app_relay;
 use crate::command::CoreCommand;
 use crate::config::{RoomSpec, parse_cidr, validate_room_spec};
 use crate::node_auth::NodeAuth;
@@ -13,6 +14,7 @@ use crate::room_pubsub::RoomPubSub;
 use crate::status::StatusHandle;
 use crate::tree::TreeState;
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use saorsa_gossip::groups::GroupContext;
 use saorsa_gossip::runtime::GossipRuntime;
 use saorsa_gossip::types::TopicId;
@@ -269,6 +271,82 @@ impl RoomManager {
         true
     }
 
+    async fn handle_app_relay(
+        &self,
+        peer: ant_quic::PeerId,
+        tag: app_relay::RoomTag,
+        payload: Bytes,
+    ) {
+        let Some(src) = ipv4_src(&payload) else {
+            return;
+        };
+        let Some(dst) = ipv4_dst(&payload) else {
+            return;
+        };
+        let room = {
+            let rooms = self.rooms.lock().await;
+            rooms
+                .iter()
+                .find(|room| {
+                    room.room_tag() == tag && ip_in_subnet(dst, room.ctx.net, room.ctx.net_len)
+                })
+                .cloned()
+        };
+        let Some(room) = room else {
+            tracing::debug!(%src, %dst, "app relay: no room for envelope");
+            return;
+        };
+        let source_peer = room
+            .roster
+            .lock()
+            .await
+            .lookup_ip_addrs(src)
+            .map(|(peer, _)| peer);
+        let Some(source_peer) = source_peer else {
+            tracing::debug!(%src, %dst, room = %room.room, "app relay: source not in room");
+            return;
+        };
+        let sender_is_source = source_peer == peer;
+        if !sender_is_source && !room.is_relay_peer(peer).await {
+            tracing::debug!(
+                %src,
+                %dst,
+                room = %room.room,
+                sender = %peer.to_hex(),
+                "app relay: untrusted source envelope"
+            );
+            return;
+        }
+        if dst == room.local_ip() {
+            if room.tun_tx.send(payload).await.is_err() {
+                tracing::warn!(room = %room.room, "app relay: room TUN closed");
+            } else {
+                tracing::debug!(%src, %dst, room = %room.room, "app relay: delivered to TUN");
+            }
+            return;
+        }
+        let target = room
+            .roster
+            .lock()
+            .await
+            .lookup_ip_addrs(dst)
+            .map(|(peer, _)| peer);
+        let Some(target) = target else {
+            tracing::debug!(%dst, room = %room.room, "app relay: target not in room");
+            return;
+        };
+        if target == peer {
+            tracing::debug!(%dst, room = %room.room, "app relay: refusing loop");
+            return;
+        }
+        let envelope = app_relay::encode(tag, &payload);
+        if room.forward_relay(target, envelope).await {
+            tracing::debug!(%src, %dst, room = %room.room, target = %target.to_hex(), "app relay: forwarded");
+        } else {
+            tracing::debug!(%src, %dst, room = %room.room, target = %target.to_hex(), "app relay: target not directly connected");
+        }
+    }
+
     pub fn spawn_dispatcher(self: &Arc<Self>) {
         let Some(mut rx) = self
             .inbound_rx
@@ -282,6 +360,10 @@ impl RoomManager {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(InboundDatagram { peer, packet }) = rx.recv().await {
+                if let Some((tag, payload)) = app_relay::decode(&packet) {
+                    manager.handle_app_relay(peer, tag, payload).await;
+                    continue;
+                }
                 let Some(dst) = ipv4_dst(&packet) else {
                     continue;
                 };
