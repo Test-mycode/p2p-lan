@@ -90,4 +90,5 @@ adb shell am force-stop com.p2plan
 - 房间密码仍需满足策略：8–64 位、大小写、数字、特殊字符。
 - VpnService 路由只覆盖房间子网；应用自身 QUIC UDP 不经过 TUN。
 - 配置保存在应用私有 SharedPreferences；密码不写入日志。
+- 监听端口默认 `0`（系统随机分配）；公网/固定入口节点应在桌面或 CLI 显式固定端口。
 - VpnService 建立后如果核心附加 TUN 失败，错误会写入状态并显示在界面。

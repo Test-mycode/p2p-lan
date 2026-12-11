@@ -377,7 +377,7 @@ impl RoomPubSub {
         let local_candidates = self
             .local_addrs
             .read()
-            .map(|a| a.candidates())
+            .map(|a| a.broadcast_candidates())
             .unwrap_or_default();
         let (self_member, members, version, expired, addrs_changed) = {
             let mut r = self.roster.lock().await;

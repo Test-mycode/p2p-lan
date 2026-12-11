@@ -13,7 +13,7 @@ pub use p2p_lan::{
 #[cfg(target_os = "android")]
 use std::collections::VecDeque;
 #[cfg(target_os = "android")]
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(target_os = "android")]
 use std::path::PathBuf;
 #[cfg(target_os = "android")]
@@ -234,6 +234,7 @@ struct StartRequest {
     local_ip: Option<String>,
     subnet: String,
     mtu: u16,
+    listen_port: u16,
 }
 
 #[cfg(target_os = "android")]
@@ -303,6 +304,7 @@ impl StartRequest {
             password: self.password,
             node_name,
             ip: local_ip,
+            listen: SocketAddr::from(([0, 0, 0, 0], self.listen_port)),
             peers,
             advertise,
             node_password,

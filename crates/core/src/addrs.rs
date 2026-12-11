@@ -1,8 +1,9 @@
 //! Local address classification and stable candidate ordering.
 //!
-//! `advertise` is an operator hint, not proof of a public mapping. Observed
-//! addresses come from ant-quic `OBSERVED_ADDRESS`/UPnP and are ordered before
-//! the local hint so a stale `advertise` port cannot hide the real mapping.
+//! `advertise` is an operator hint. Observed addresses come from ant-quic
+//! `OBSERVED_ADDRESS`/UPnP and are path-scoped, so they stay local for
+//! diagnostics and are never published in the room roster. Only explicit
+//! advertise and local interface addresses are broadcast.
 
 use ant_quic::reachability::{ReachabilityScope, socket_addr_scope};
 use std::collections::{HashMap, HashSet};
@@ -81,44 +82,44 @@ impl LocalAddrs {
         true
     }
 
-    /// Dialable hints in priority order:
-    /// observed global -> explicit advertise -> derived local -> physical ->
-    /// observed local.
-    pub fn candidates(&self) -> Vec<SocketAddr> {
+    /// Stable addresses that may be published to other room members.
+    ///
+    /// Observed addresses are deliberately excluded: they are scoped to the
+    /// path (local endpoint, remote peer) that observed them and are not
+    /// valid dial hints for every room member. Only an explicit advertise
+    /// address and local interface addresses are safe to broadcast.
+    pub fn broadcast_candidates(&self) -> Vec<SocketAddr> {
         let mut out = Vec::new();
-        for addr in &self.observed {
-            if scope_rank(*addr) == 0 {
-                out.push(*addr);
-            }
-        }
         if let Some(addr) = self.advertise {
-            // Once a peer has observed our public source port, a stale
-            // operator hint with the same IP but the local listen port would
-            // only cause failed dial attempts.
-            let conflicts_with_observed = self.observed.iter().any(|observed| {
-                scope_rank(*observed) == 0
-                    && observed.ip() == addr.ip()
-                    && observed.port() != addr.port()
-            });
-            if !conflicts_with_observed {
+            if is_broadcastable(addr) {
                 out.push(addr);
             }
         }
-        if let Some(addr) = self
-            .derived
-            .filter(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
-        {
-            out.push(addr);
-        }
-        out.extend(self.physical.iter().copied());
-        for addr in &self.observed {
-            if scope_rank(*addr) != 0 {
-                out.push(*addr);
+        if let Some(addr) = self.derived {
+            if is_local_broadcastable(addr) {
+                out.push(addr);
             }
         }
+        out.extend(
+            self.physical
+                .iter()
+                .copied()
+                .filter(|addr| is_local_broadcastable(*addr)),
+        );
         dedupe_addrs(&mut out);
         out
     }
+}
+
+fn is_local_broadcastable(addr: SocketAddr) -> bool {
+    is_broadcastable(addr) && scope_rank(addr) == 1
+}
+
+fn is_broadcastable(addr: SocketAddr) -> bool {
+    !addr.ip().is_unspecified()
+        && !addr.ip().is_loopback()
+        && !addr.ip().is_multicast()
+        && addr.port() != 0
 }
 
 /// Keep only public egress observations and drop relay/peer endpoint IPs.
@@ -200,30 +201,47 @@ mod tests {
     }
 
     #[test]
-    fn observed_global_drops_stale_advertise_port() {
+    fn broadcast_keeps_stable_addresses_and_drops_observed() {
+        let advertise = addr([203, 0, 113, 7], 5000);
+        let derived = addr([192, 168, 1, 2], 9000);
+        let physical = addr([192, 168, 1, 2], 9000);
+        let observed = addr([114, 86, 137, 31], 9000);
         let local = LocalAddrs::new(
-            Some(addr([0, 0, 0, 0], 9000)),
-            Some(addr([114, 86, 137, 31], 9000)),
-            Some(addr([192, 168, 1, 2], 9000)),
-            Vec::new(),
-            vec![addr([114, 86, 137, 31], 51234)],
+            Some(addr([0, 0, 0, 0], 0)),
+            Some(advertise),
+            Some(derived),
+            vec![physical, addr([0, 0, 0, 0], 9000)],
+            vec![observed],
         );
-        let candidates = local.candidates();
-        assert_eq!(candidates[0], addr([114, 86, 137, 31], 51234));
-        assert!(!candidates.contains(&addr([114, 86, 137, 31], 9000)));
-        assert!(candidates.contains(&addr([192, 168, 1, 2], 9000)));
+
+        let broadcast = local.broadcast_candidates();
+        assert!(broadcast.contains(&advertise));
+        assert!(broadcast.contains(&derived));
+        assert!(!broadcast.contains(&observed));
+        assert!(!broadcast.contains(&addr([0, 0, 0, 0], 9000)));
+        assert_eq!(broadcast.len(), 2);
     }
 
     #[test]
-    fn advertise_is_kept_for_a_different_public_ip() {
+    fn broadcast_drops_global_interface_hints_unless_advertised() {
+        let public = addr([116, 230, 142, 186], 4011);
         let local = LocalAddrs::new(
             None,
-            Some(addr([114, 86, 137, 31], 9000)),
             None,
-            Vec::new(),
-            vec![addr([203, 0, 113, 7], 51234)],
+            Some(public),
+            vec![public],
+            vec![public],
         );
-        assert!(local.candidates().contains(&addr([114, 86, 137, 31], 9000)));
+        assert!(local.broadcast_candidates().is_empty());
+
+        let with_advertise = LocalAddrs::new(
+            None,
+            Some(public),
+            Some(public),
+            vec![public],
+            Vec::new(),
+        );
+        assert_eq!(with_advertise.broadcast_candidates(), vec![public]);
     }
 
     #[test]
@@ -239,8 +257,7 @@ mod tests {
             ],
         );
         assert_eq!(local.observed.len(), 1);
-        let first = local.candidates();
         assert!(!local.replace_observed(vec![addr([114, 86, 137, 31], 51234)]));
-        assert_eq!(local.candidates(), first);
+        assert_eq!(local.observed.len(), 1);
     }
 }

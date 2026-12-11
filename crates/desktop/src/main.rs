@@ -471,6 +471,8 @@ mod app {
         subnet: String,
         #[serde(default = "default_mtu")]
         mtu: u16,
+        #[serde(default)]
+        listen_port: u16,
         relay_nodes: String,
         #[serde(default)]
         tree_root: bool,
@@ -496,6 +498,7 @@ mod app {
         advertise: String,
         subnet: String,
         mtu: u16,
+        listen_port: u16,
         relay_nodes: String,
         tree_root: bool,
         relay_only: bool,
@@ -555,6 +558,7 @@ mod app {
                     .map(|s| s.subnet.clone())
                     .unwrap_or_else(|| "10.42.0.0/24".to_owned()),
                 mtu: saved.as_ref().map(|s| s.mtu).unwrap_or_else(default_mtu),
+                listen_port: saved.as_ref().map(|s| s.listen_port).unwrap_or(0),
                 relay_nodes: saved
                     .as_ref()
                     .map(|s| s.relay_nodes.clone())
@@ -601,6 +605,7 @@ mod app {
                 advertise: self.advertise.clone(),
                 subnet: self.subnet.clone(),
                 mtu: self.mtu,
+                listen_port: self.listen_port,
                 relay_nodes: self.relay_nodes.clone(),
                 tree_root: self.tree_root,
                 relay_only: self.relay_only,
@@ -774,7 +779,7 @@ mod app {
                     self.node_name.trim().to_owned()
                 },
                 ip: fixed_ip,
-                listen: "0.0.0.0:9000".parse().expect("literal"),
+                listen: SocketAddr::from(([0, 0, 0, 0], self.listen_port)),
                 peers,
                 advertise,
                 node_password,
@@ -971,6 +976,10 @@ mod app {
                     ui.label("MTU");
                     ui.add(egui::DragValue::new(&mut self.mtu).range(576..=1400))
                         .on_hover_text("TUN MTU；默认 1100。调高需确认路径 MTU 与 relay 余量");
+                    ui.end_row();
+                    ui.label("监听端口");
+                    ui.add(egui::DragValue::new(&mut self.listen_port).range(0..=65535))
+                        .on_hover_text("0 表示系统随机分配；公网节点建议固定");
                     ui.end_row();
                     ui.label("IP");
                     ui.horizontal(|ui| {

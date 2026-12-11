@@ -82,6 +82,7 @@ data class FormState(
     val localIp: String = "",
     val subnet: String = "10.42.0.0/24",
     val mtu: String = "1100",
+    val listenPort: String = "0",
 )
 
 data class MemberUi(
@@ -149,6 +150,7 @@ class MainActivity : ComponentActivity() {
             localIp = prefs.getString("localIp", "") ?: "",
             subnet = prefs.getString("subnet", "10.42.0.0/24") ?: "10.42.0.0/24",
             mtu = prefs.getString("mtu", "1100") ?: "1100",
+            listenPort = prefs.getString("listenPort", "0") ?: "0",
         )
     }
 }
@@ -480,6 +482,16 @@ private fun InputTab(
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
+        OutlinedTextField(
+            value = form.listenPort,
+            onValueChange = { onForm(form.copy(listenPort = it)) },
+            label = { Text("监听端口（0=自动）") },
+            placeholder = { Text("0 表示系统随机分配") },
+            enabled = enabled,
+            singleLine = true,
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = form.mtu,
@@ -641,6 +653,7 @@ private fun saveForm(prefs: SharedPreferences, form: FormState) {
         .putString("localIp", form.localIp)
         .putString("subnet", form.subnet)
         .putString("mtu", form.mtu)
+        .putString("listenPort", form.listenPort)
         .apply()
 }
 
@@ -662,6 +675,7 @@ private fun buildConfigJson(form: FormState): JSONObject = JSONObject().apply {
     put("local_ip", form.localIp.trim().ifBlank { null } ?: JSONObject.NULL)
     put("subnet", form.subnet.trim())
     put("mtu", form.mtu.toIntOrNull() ?: 1100)
+    put("listen_port", form.listenPort.toIntOrNull()?.coerceIn(0, 65535) ?: 0)
 }
 
 private fun parseStatus(raw: String): StatusUi {

@@ -26,7 +26,8 @@ pub struct Member {
     /// Human-readable node name; display only.
     #[serde(default)]
     pub name: String,
-    /// Advertised underlay addresses (dialable hints). May include NAT-observed addresses.
+    /// Stable underlay addresses broadcast to the room. Never path-observed
+    /// NAT endpoints; those are only valid for the peer that observed them.
     pub addrs: Vec<SocketAddr>,
     /// Join/update epoch in milliseconds. Higher wins during roster merge.
     pub epoch: u64,

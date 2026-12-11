@@ -41,6 +41,12 @@ struct RegistryState {
     suppressed: HashSet<PeerId>,
     upgrading: HashSet<PeerId>,
     addrs: HashMap<PeerId, Vec<SocketAddr>>,
+    /// Underlay address of a peer as seen through a live connection. This is
+    /// path-scoped and never published in the room roster.
+    peer_remote: HashMap<PeerId, SocketAddr>,
+    /// Local reflexive addresses observed by each peer. Kept only for local
+    /// diagnostics; it is not a dial hint for other peers.
+    peer_observed: HashMap<PeerId, Vec<SocketAddr>>,
     coordinators: HashMap<PeerId, SocketAddr>,
     relays: HashMap<PeerId, Vec<SocketAddr>>,
     probe_addrs: HashSet<SocketAddr>,
@@ -95,10 +101,21 @@ impl ConnectionRegistry {
         method: String,
     ) {
         let remote = conn.remote_address();
+        let observed = conn.all_observed_addresses();
         let conn = Arc::new(P2pLinkConn::new(conn, peer, remote));
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (pending, rejected, existing, installed) = {
             let mut st = self.state.lock().await;
+            st.peer_remote.insert(peer, remote);
+            st.peer_observed.insert(peer, observed);
+            if let Some(observed) = st.peer_observed.get(&peer) {
+                tracing::debug!(
+                    peer = %peer.to_hex(),
+                    remote = %remote,
+                    observed = ?observed,
+                    "per-peer underlay addresses"
+                );
+            }
             st.dialing.remove(&peer);
             if st.suppressed.contains(&peer) {
                 (VecDeque::new(), true, None, false)
@@ -403,12 +420,12 @@ impl ConnectionRegistry {
     async fn dial_peer(self: Arc<Self>, peer: PeerId) {
         let candidates = {
             let st = self.state.lock().await;
-            st.addrs.get(&peer).cloned().unwrap_or_default()
+            let mut candidates = st.addrs.get(&peer).cloned().unwrap_or_default();
+            if let Some(remote) = st.peer_remote.get(&peer) {
+                candidates.push(*remote);
+            }
+            order_candidates(&candidates)
         };
-        if candidates.is_empty() {
-            self.dial_failed(peer, "no advertised addresses").await;
-            return;
-        }
         let (coordinator, relays) = {
             let st = self.state.lock().await;
             (
@@ -416,41 +433,84 @@ impl ConnectionRegistry {
                 st.relays.get(&peer).cloned().unwrap_or_default(),
             )
         };
-        let strategy = self.strategy_for(peer, coordinator, &relays);
-        tracing::debug!(
-            peer = %peer.to_hex(),
-            relay_count = self.relay_pool.len(),
-            coordinator = ?coordinator,
-            "dialing with fallback strategy"
-        );
-        let attempted = tokio::time::timeout(
-            CONNECT_ATTEMPT_TIMEOUT,
-            self.endpoint.connect_with_fallback_candidates(
-                candidates.clone(),
-                Some(strategy),
-                Some(peer),
-            ),
-        )
-        .await;
-        let (method, addr) = match attempted {
-            Ok(Ok((_peer_conn, method))) => {
-                let method = format!("{:?}", method);
-                let addr = self
-                    .endpoint
-                    .get_quic_connection(&peer)
-                    .ok()
-                    .flatten()
-                    .map(|conn| conn.remote_address())
-                    .unwrap_or_else(|| candidates[0]);
-                (method, addr)
+        let (method, addr) = if candidates.is_empty() {
+            tracing::debug!(
+                peer = %peer.to_hex(),
+                coordinator = ?coordinator,
+                "no stable address; trying coordinator"
+            );
+            match self.try_coordinated_dial(peer).await {
+                Ok(result) => result,
+                Err(err) => {
+                    self.dial_failed(peer, &format!("coordinated connect failed: {err}"))
+                        .await;
+                    return;
+                }
             }
-            Ok(Err(err)) => {
-                self.dial_failed(peer, &err.to_string()).await;
-                return;
-            }
-            Err(_) => {
-                self.dial_failed(peer, "fallback connect timed out").await;
-                return;
+        } else {
+            let strategy = self.strategy_for(peer, coordinator, &relays);
+            tracing::debug!(
+                peer = %peer.to_hex(),
+                relay_count = self.relay_pool.len(),
+                coordinator = ?coordinator,
+                "dialing with fallback strategy"
+            );
+            let attempted = tokio::time::timeout(
+                CONNECT_ATTEMPT_TIMEOUT,
+                self.endpoint.connect_with_fallback_candidates(
+                    candidates.clone(),
+                    Some(strategy),
+                    Some(peer),
+                ),
+            )
+            .await;
+            match attempted {
+                Ok(Ok((_peer_conn, method))) => {
+                    let method = format!("{:?}", method);
+                    let addr = self
+                        .endpoint
+                        .get_quic_connection(&peer)
+                        .ok()
+                        .flatten()
+                        .map(|conn| conn.remote_address())
+                        .unwrap_or(candidates[0]);
+                    (method, addr)
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        peer = %peer.to_hex(),
+                        error = %err,
+                        "stable dial failed; trying coordinator"
+                    );
+                    match self.try_coordinated_dial(peer).await {
+                        Ok(result) => result,
+                        Err(coord_err) => {
+                            self.dial_failed(
+                                peer,
+                                &format!("stable: {err}; coordinated: {coord_err}"),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        peer = %peer.to_hex(),
+                        "stable dial timed out; trying coordinator"
+                    );
+                    match self.try_coordinated_dial(peer).await {
+                        Ok(result) => result,
+                        Err(coord_err) => {
+                            self.dial_failed(
+                                peer,
+                                &format!("stable timed out; coordinated: {coord_err}"),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
             }
         };
         if self.state.lock().await.suppressed.contains(&peer) {
@@ -478,6 +538,32 @@ impl ConnectionRegistry {
             Err(err) => {
                 self.dial_failed(peer, &err.to_string()).await;
             }
+        }
+    }
+
+    async fn try_coordinated_dial(
+        &self,
+        peer: PeerId,
+    ) -> Result<(String, SocketAddr), String> {
+        let attempted = tokio::time::timeout(
+            CONNECT_ATTEMPT_TIMEOUT,
+            self.endpoint.connect_peer(peer),
+        )
+        .await;
+        match attempted {
+            Ok(Ok(peer_conn)) => {
+                let method = format!("{:?}", peer_conn.traversal_method);
+                let addr = self
+                    .endpoint
+                    .get_quic_connection(&peer)
+                    .ok()
+                    .flatten()
+                    .map(|conn| conn.remote_address())
+                    .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+                Ok((method, addr))
+            }
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err("connect_peer timed out".to_owned()),
         }
     }
 
@@ -592,6 +678,11 @@ impl ConnectionRegistry {
             st.pending.remove(&peer);
             st.dialing.remove(&peer);
             st.active.remove(&peer);
+            st.addrs.remove(&peer);
+            st.coordinators.remove(&peer);
+            st.relays.remove(&peer);
+            st.peer_remote.remove(&peer);
+            st.peer_observed.remove(&peer);
         }
         let _ = self.endpoint.disconnect(&peer).await;
         tracing::info!(peer = %peer.to_hex(), "peer unpinned and disconnected");
@@ -631,6 +722,21 @@ impl ConnectionRegistry {
                     st.active.retain(|peer, seen| {
                         keep.contains(peer) || now.duration_since(*seen) <= data_idle
                     });
+                    st.conns.retain(|_, entry| entry.conn.is_open());
+                    let live: HashSet<PeerId> = st
+                        .conns
+                        .keys()
+                        .copied()
+                        .chain(st.keep.iter().copied())
+                        .chain(st.active.keys().copied())
+                        .chain(st.dialing.iter().copied())
+                        .collect();
+                    st.addrs.retain(|peer, _| live.contains(peer));
+                    st.coordinators.retain(|peer, _| live.contains(peer));
+                    st.relays.retain(|peer, _| live.contains(peer));
+                    st.peer_remote.retain(|peer, _| live.contains(peer));
+                    st.peer_observed.retain(|peer, _| live.contains(peer));
+                    st.pending.retain(|peer, _| live.contains(peer));
                     let mut peers: Vec<(PeerId, bool)> =
                         keep.iter().copied().map(|peer| (peer, true)).collect();
                     for peer in st.active.keys() {
@@ -718,7 +824,11 @@ impl ConnectionRegistry {
 
         let addrs = {
             let st = self.state.lock().await;
-            st.addrs.get(&peer).cloned().unwrap_or_default()
+            let mut addrs = st.addrs.get(&peer).cloned().unwrap_or_default();
+            if let Some(remote) = st.peer_remote.get(&peer) {
+                addrs.push(*remote);
+            }
+            addrs
         };
         let mut upgraded = false;
         for addr in order_candidates(&addrs) {

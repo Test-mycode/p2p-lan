@@ -156,7 +156,7 @@ impl RoomManager {
         let addrs = self
             .local_addrs
             .read()
-            .map(|a| a.candidates())
+            .map(|a| a.broadcast_candidates())
             .unwrap_or_default();
         let preferred = crate::state::load_last_ip(&ctx.room, &self_peer.0);
 

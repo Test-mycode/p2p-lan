@@ -220,7 +220,7 @@ pub async fn run_core(
     )));
     let self_addrs = local_addrs
         .read()
-        .map(|a| a.candidates())
+        .map(|a| a.broadcast_candidates())
         .unwrap_or_default();
     publish_local_addrs(&status, &local_addrs);
     tracing::info!(
@@ -445,7 +445,7 @@ fn spawn_local_addr_refresh(
                 publish_local_addrs(&status, &local_addrs);
                 let candidates = local_addrs
                     .read()
-                    .map(|a| a.candidates())
+                    .map(|a| a.broadcast_candidates())
                     .unwrap_or_default();
                 tracing::info!(addrs = ?candidates, "local address hints updated");
             }
