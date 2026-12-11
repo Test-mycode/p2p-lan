@@ -452,7 +452,7 @@ private fun InputTab(
             value = form.advertise,
             onValueChange = { onForm(form.copy(advertise = it)) },
             label = { Text("advertise") },
-            placeholder = { Text("仅真实 UDP 端口转发时填写") },
+            placeholder = { Text("host:port；仅真实 UDP 端口转发时填写") },
             enabled = enabled,
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),

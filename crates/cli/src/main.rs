@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use p2p_lan::{
-    CoreConfig, DEFAULT_MTU, default_node_name, resolve_endpoints, spawn_core,
+    CoreConfig, DEFAULT_MTU, default_node_name, resolve_advertise, resolve_endpoints, spawn_core,
 };
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -35,9 +35,10 @@ struct Args {
     /// Node admission password. Required only when the known node requires auth.
     #[arg(long)]
     node_password: Option<String>,
-    /// Explicitly mapped underlay address. Only set when UDP port forwarding exists.
+    /// Explicitly mapped underlay address. Hostnames are accepted as host:port;
+    /// only set when UDP port forwarding exists.
     #[arg(long)]
-    advertise: Option<SocketAddr>,
+    advertise: Option<String>,
     /// TUN adapter name.
     #[arg(long, default_value = "P2PLAN")]
     tun_name: String,
@@ -90,7 +91,7 @@ impl From<Args> for CoreConfig {
             ip: args.ip,
             listen: args.listen,
             peers: Vec::new(),
-            advertise: args.advertise,
+            advertise: None,
             node_password: args.node_password,
             tun_name: args.tun_name,
             mtu: args.mtu,
@@ -122,6 +123,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let peers = resolve_endpoints(&args.peer)?;
     let relay_nodes = resolve_endpoints(&args.relay_node)?;
+    let advertise = resolve_advertise(args.advertise.as_deref())?;
     let rooms_file = args.rooms_file.clone();
     let web_mode = args.web_listen.is_some();
     let room_given = args.room.as_deref().is_some_and(|v| !v.trim().is_empty());
@@ -134,6 +136,7 @@ async fn main() -> Result<()> {
     let mut config: CoreConfig = args.into();
     config.peers = peers;
     config.relay_nodes = relay_nodes;
+    config.advertise = advertise;
     if let Some(path) = rooms_file {
         let bytes = std::fs::read(&path)
             .map_err(|err| anyhow::anyhow!("read rooms file {}: {err}", path.display()))?;

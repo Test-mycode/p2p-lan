@@ -29,7 +29,8 @@ mod tun_win;
 
 pub use protocol::{room_hex, room_id};
 pub use config::{
-    CoreConfig, DEFAULT_MTU, RoomSpec, default_node_name, resolve_endpoints, validate_password,
+    CoreConfig, DEFAULT_MTU, RoomSpec, default_node_name, resolve_advertise, resolve_endpoints,
+    validate_password,
 };
 pub use runtime::{CoreHandle, run_core, spawn_core};
 pub use paths::set_data_dir;

@@ -302,6 +302,26 @@ pub fn resolve_endpoints(inputs: &[String]) -> Result<Vec<SocketAddr>> {
     Ok(resolved)
 }
 
+/// Resolve the single explicit `advertise` endpoint.
+///
+/// A hostname may return multiple A/AAAA records. Prefer the first IPv4
+/// address because the current overlay data plane is IPv4-only; fall back to
+/// IPv6 only when no IPv4 record exists.
+pub fn resolve_advertise(input: Option<&str>) -> Result<Option<SocketAddr>> {
+    let Some(text) = input.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let addrs = resolve_endpoints(&[text.to_owned()])
+        .with_context(|| format!("解析 advertise 地址失败: {text}"))?;
+    let addr = addrs
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| addrs.first().copied())
+        .with_context(|| format!("advertise 地址没有解析结果: {text}"))?;
+    Ok(Some(addr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +364,15 @@ mod tests {
         assert_eq!(resolved.len(), 2);
         assert!(resolved[0].is_ipv6());
         assert!(resolved[1].is_ipv4());
+    }
+
+    #[test]
+    fn resolves_advertise_hostname_and_prefers_ipv4() {
+        let addr = resolve_advertise(Some("localhost:4011")).unwrap().unwrap();
+        assert!(addr.is_ipv4());
+        assert_eq!(addr.port(), 4011);
+        assert!(resolve_advertise(None).unwrap().is_none());
+        assert!(resolve_advertise(Some("   ")).unwrap().is_none());
     }
 
     #[test]

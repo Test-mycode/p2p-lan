@@ -363,7 +363,7 @@ mod app {
     use eframe::egui;
     use p2p_lan::{
         CoreConfig, CoreHandle, DEFAULT_MTU, Phase, RoomSpec, Status, default_node_name,
-        resolve_endpoints, spawn_core, validate_password,
+        resolve_advertise, resolve_endpoints, spawn_core, validate_password,
     };
     use serde::{Deserialize, Serialize};
     use std::collections::VecDeque;
@@ -666,15 +666,11 @@ mod app {
                 let value = self.node_password.trim();
                 (!value.is_empty()).then(|| value.to_owned())
             };
-            let advertise = if self.advertise.trim().is_empty() {
-                None
-            } else {
-                match self.advertise.trim().parse::<SocketAddr>() {
-                    Ok(addr) => Some(addr),
-                    Err(err) => {
-                        self.error = Some(format!("advertise 地址无效: {err}"));
-                        return None;
-                    }
+            let advertise = match resolve_advertise(Some(self.advertise.as_str())) {
+                Ok(addr) => addr,
+                Err(err) => {
+                    self.error = Some(format!("advertise 地址无效: {err:#}"));
+                    return None;
                 }
             };
             let fixed_ip = if self.auto_ip {
@@ -946,7 +942,7 @@ mod app {
                     ui.label("advertise");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.advertise)
-                            .hint_text("仅真实 UDP 端口转发时填写；否则留空"),
+                            .hint_text("host:port；仅真实 UDP 端口转发时填写"),
                     );
                     ui.end_row();
                     ui.label("打洞协调候选");

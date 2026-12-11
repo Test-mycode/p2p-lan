@@ -161,7 +161,7 @@ Token 也可以通过 `--web-token` 显式指定。页面配置（房间、密�
 | `--listen` | 本地 UDP 监听地址，默认 `0.0.0.0:9000` |
 | `--peer` | known peer `host:port`，可重复 |
 | `--node-password` | 节点准入密码；对端启用认证时必填 |
-| `--advertise` | 明确映射的公网 UDP 地址；仅在确有端口映射时填写 |
+| `--advertise` | 明确映射的公网 UDP 地址，支持 `host:port`；仅在确有端口映射时填写 |
 | `--relay-node` | ant-quic relay/MASQUE 回退节点，可重复 |
 | `--tree-root` | 作为该房间控制树 root / 打洞协调候选 |
 | `--relay-only` | 只加入控制和 relay，不创建 TUN |

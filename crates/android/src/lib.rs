@@ -7,7 +7,8 @@
 pub use p2p_lan as core;
 pub use p2p_lan::{
     CoreConfig, CoreHandle, DEFAULT_MTU, MemberStatus, Phase, RoomSpec, RoomStatus, Status,
-    StatusHandle, TreeStatus, default_node_name, resolve_endpoints, spawn_core, validate_password,
+    StatusHandle, TreeStatus, default_node_name, resolve_advertise, resolve_endpoints, spawn_core,
+    validate_password,
 };
 
 #[cfg(target_os = "android")]
@@ -267,19 +268,8 @@ impl StartRequest {
         } else {
             self.node_name.trim().to_owned()
         };
-        let advertise = match self
-            .advertise
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(value) => Some(
-                value
-                    .parse()
-                    .map_err(|err| anyhow::anyhow!("advertise 地址无效: {value}: {err}"))?,
-            ),
-            None => None,
-        };
+        let advertise = resolve_advertise(self.advertise.as_deref())
+            .map_err(|err| anyhow::anyhow!("advertise 地址无效: {err:#}"))?;
         let node_password = self
             .node_password
             .as_deref()
